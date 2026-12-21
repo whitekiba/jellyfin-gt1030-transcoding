@@ -1,0 +1,4731 @@
+Description: Add h264_cuda, an H.264 encoder running on CUDA cores
+ For NVIDIA GPUs without a usable NVENC block (e.g. GeForce GT 1030): motion
+ estimation, intra prediction, transform, quantisation, reconstruction,
+ deblocking and CAVLC entropy coding run as CUDA kernels; the CPU only writes
+ the parameter sets and slice headers and runs the rate control.
+ .
+ The encoder takes AV_PIX_FMT_CUDA frames (NV12 / YUV420P) from NVDEC and the
+ CUDA filters as well as NV12 / YUV420P frames in system memory. It is built
+ with the same switches as the CUDA filters (--enable-ffnvcodec plus
+ --enable-cuda-llvm or --enable-cuda-nvcc) and adds no new dependencies.
+ .
+ Bitstream: H.264 with CAVLC, P slices with one reference picture, no
+ B-frames, Constrained Baseline coding tools (signalled as Main or High on
+ request), POC type 2.
+ .
+ Apply on top of jellyfin-ffmpeg's debian/patches (append to the series).
+Forwarded: no
+---
+diff --git FFmpeg.orig/configure FFmpeg/configure
+--- FFmpeg.orig/configure
++++ FFmpeg/configure
+@@ -3605,6 +3605,8 @@ h264_mediacodec_encoder_select="extract_extradata_bsf h264_metadata"
+ h264_mf_encoder_deps="mediafoundation"
+ h264_mmal_decoder_deps="mmal"
+ h264_nvenc_encoder_deps="nvenc"
++h264_cuda_encoder_deps="ffnvcodec"
++h264_cuda_encoder_deps_any="cuda_nvcc cuda_llvm"
+ h264_nvenc_encoder_select="atsc_a53"
+ h264_oh_decoder_deps="ohcodec"
+ h264_oh_decoder_select="h264_mp4toannexb_bsf"
+diff --git FFmpeg.orig/libavcodec/Makefile FFmpeg/libavcodec/Makefile
+--- FFmpeg.orig/libavcodec/Makefile
++++ FFmpeg/libavcodec/Makefile
+@@ -73,6 +73,7 @@ include $(SRC_PATH)/libavcodec/aac/Makefile
+ include $(SRC_PATH)/libavcodec/hevc/Makefile
+ include $(SRC_PATH)/libavcodec/opus/Makefile
+ include $(SRC_PATH)/libavcodec/vvc/Makefile
++include $(SRC_PATH)/libavcodec/cuh264/Makefile
+ include $(SRC_PATH)/libavcodec/vulkan/Makefile
+ -include $(SRC_PATH)/libavcodec/$(ARCH)/hevc/Makefile
+ -include $(SRC_PATH)/libavcodec/$(ARCH)/vvc/Makefile
+@@ -444,6 +445,7 @@ OBJS-$(CONFIG_H264_MEDIACODEC_ENCODER) += mediacodecenc.o
+ OBJS-$(CONFIG_H264_MF_ENCODER)         += mfenc.o mf_utils.o
+ OBJS-$(CONFIG_H264_MMAL_DECODER)       += mmaldec.o
+ OBJS-$(CONFIG_H264_NVENC_ENCODER)      += nvenc_h264.o nvenc.o
++OBJS-$(CONFIG_H264_CUDA_ENCODER)       += h264_cudaenc.o
+ OBJS-$(CONFIG_H264_OH_DECODER)         += ohcodec.o ohdec.o
+ OBJS-$(CONFIG_H264_OH_ENCODER)         += ohcodec.o ohenc.o
+ OBJS-$(CONFIG_H264_OMX_ENCODER)        += omx.o
+diff --git FFmpeg.orig/libavcodec/allcodecs.c FFmpeg/libavcodec/allcodecs.c
+--- FFmpeg.orig/libavcodec/allcodecs.c
++++ FFmpeg/libavcodec/allcodecs.c
+@@ -945,6 +945,7 @@ extern const FFCodec ff_vp9_qsv_decoder;
+ extern const FFCodec ff_vp9_vaapi_encoder;
+ extern const FFCodec ff_vp9_qsv_encoder;
+ extern const FFCodec ff_vvc_qsv_decoder;
++extern const FFCodec ff_h264_cuda_encoder;
+ 
+ // null codecs
+ extern const FFCodec ff_vnull_decoder;
+diff --git FFmpeg.orig/libavcodec/cuh264/Makefile FFmpeg/libavcodec/cuh264/Makefile
+new file mode 100644
+--- /dev/null
++++ FFmpeg/libavcodec/cuh264/Makefile
+@@ -0,0 +1,4 @@
++clean::
++		$(RM) $(CLEANSUFFIXES:%=libavcodec/cuh264/%)
++
++OBJS-$(CONFIG_H264_CUDA_ENCODER)    += cuh264/cuh264enc.o cuh264/cuh264_kernels.ptx.o
+diff --git FFmpeg.orig/libavcodec/cuh264/cuh264_common.h FFmpeg/libavcodec/cuh264/cuh264_common.h
+new file mode 100644
+--- /dev/null
++++ FFmpeg/libavcodec/cuh264/cuh264_common.h
+@@ -0,0 +1,165 @@
++/*
++ * cuh264 - H.264 encoder running entirely on CUDA cores (no NVENC needed)
++ *
++ * Definitions shared between the host code (C) and the CUDA kernels.
++ * The kernels are compiled to PTX by clang exactly like FFmpeg compiles its
++ * own CUDA filters (--enable-cuda-llvm), so this header must stay plain C
++ * and must not depend on any CUDA SDK header.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef CUH264_COMMON_H
++#define CUH264_COMMON_H
++
++/* Padding of the reconstructed reference planes (edge replicated). Motion
++ * vectors are clamped so that every access of motion compensation stays
++ * inside this border, which makes the padded planes equivalent to the
++ * coordinate clamping of the H.264 specification. */
++#define CUH264_PADY 32
++#define CUH264_PADC 16
++
++/* CAVLC "slots": independently coded residual blocks of one macroblock,
++ * in bitstream order:
++ *   0      Intra16x16 luma DC
++ *   1..16  luma 4x4 blocks (luma4x4BlkIdx 0..15), AC only for Intra16x16
++ *   17,18  Cb DC, Cr DC
++ *   19..22 Cb AC (chroma4x4BlkIdx 0..3), 23..26 Cr AC */
++#define CUH264_SLOTS       27
++#define CUH264_SLOT_WORDS  16   /* 512 bits, worst case CAVLC block is < 480 */
++#define CUH264_HDR_WORDS    8   /* 256 bits for the macroblock header */
++#define CUH264_PARTS       (CUH264_SLOTS + 1)
++
++/* coarse motion search range in quarter-resolution pixels (x4 at full res) */
++#define CUH264_ME_L2_RANGE 12
++
++#define CUH264_MAX_LEVEL 2063   /* largest |level| CAVLC can code with level_prefix <= 15 */
++
++enum {
++    CUH264_MB_I16   = 0,
++    CUH264_MB_P16   = 1,
++    CUH264_MB_PSKIP = 2,
++};
++
++enum {
++    CUH264_STAT_COST   = 0,  /* sum of ME / intra cost for rate control */
++    CUH264_STAT_BITS   = 1,  /* total bits of the slice (incl. header) */
++    CUH264_STAT_ERROR  = 2,  /* overflow / error flags */
++    CUH264_STAT_SKIP   = 3,  /* number of skipped macroblocks */
++    CUH264_STAT_INTRA  = 4,  /* intra cost estimate (scene cut detection) */
++    CUH264_STAT_COUNT  = 8,
++};
++
++#if defined(__CUDA_ARCH__) || defined(__NVPTX__)
++#define CUH264_PTR(T) T *
++#else
++#define CUH264_PTR(T) unsigned long long
++#endif
++
++typedef struct CUH264MBInfo {
++    short mv[2];        /* final motion vector (quarter pel) */
++    short mvp[2];       /* motion vector predictor (8.4.1.3) */
++    short pskip[2];     /* P_Skip motion vector (8.4.1.1) */
++    short mvd[2];       /* mv - mvp, coded in the bitstream */
++    unsigned char type; /* CUH264_MB_* */
++    unsigned char i16mode;
++    unsigned char cmode;
++    unsigned char cbp;  /* luma bits 0..3, chroma << 4 */
++    signed char   qp;   /* QP the macroblock was quantised with */
++    signed char   qpd;  /* mb_qp_delta */
++    unsigned char nnz_dc[3]; /* total_coeff of luma DC, Cb DC, Cr DC */
++    unsigned char aq;   /* unused */
++    unsigned char nnz[24];   /* total_coeff: luma blkIdx 0..15, Cb 0..3, Cr 0..3 */
++    unsigned char dirty;     /* mvp or pskip changed in the last mvpred pass */
++    unsigned char pad[13];
++} CUH264MBInfo;
++
++/* kernels copy CUH264MBInfo as 16 words */
++#ifdef __cplusplus
++static_assert(sizeof(CUH264MBInfo) == 64, "CUH264MBInfo must be 64 bytes");
++#else
++_Static_assert(sizeof(CUH264MBInfo) == 64, "CUH264MBInfo must be 64 bytes");
++#endif
++
++/* Everything the kernels need, passed by value to every kernel. */
++typedef struct CUH264Params {
++    /* current source picture, coded size (w16 x h16), no padding */
++    CUH264_PTR(unsigned char) cur_y;
++    CUH264_PTR(unsigned char) cur_u;
++    CUH264_PTR(unsigned char) cur_v;
++    /* source pyramids (1/2 and 1/4 resolution) of current and previous picture */
++    CUH264_PTR(unsigned char) l1_cur;
++    CUH264_PTR(unsigned char) l1_prev;
++    CUH264_PTR(unsigned char) l2_cur;
++    CUH264_PTR(unsigned char) l2_prev;
++    /* reconstruction of the current picture (padded planes, pointer at origin) */
++    CUH264_PTR(unsigned char) rec_y;
++    CUH264_PTR(unsigned char) rec_u;
++    CUH264_PTR(unsigned char) rec_v;
++    /* reference picture (= previous reconstruction) and its half-pel planes */
++    CUH264_PTR(unsigned char) ref_y;
++    CUH264_PTR(unsigned char) ref_u;
++    CUH264_PTR(unsigned char) ref_v;
++    CUH264_PTR(unsigned char) ref_hh;   /* b: (x+1/2, y)   */
++    CUH264_PTR(unsigned char) ref_hv;   /* h: (x, y+1/2)   */
++    CUH264_PTR(unsigned char) ref_hc;   /* j: (x+1/2, y+1/2) */
++
++    CUH264_PTR(CUH264MBInfo) mb;
++    CUH264_PTR(short) coef;             /* mbn * SLOTS * 16, scan order */
++    CUH264_PTR(int) mv_l2;              /* per MB, packed (x | y << 16) */
++    CUH264_PTR(int) mv_l1;
++    CUH264_PTR(int) mv_fp;
++    CUH264_PTR(int) mv_prev;            /* final mvs of the previous P picture */
++    CUH264_PTR(int) me_cost;            /* per MB SATD of the chosen mv */
++    CUH264_PTR(unsigned int) stats;     /* CUH264_STAT_* */
++    CUH264_PTR(signed char) qp_mb;      /* per MB QP (adaptive quantisation) */
++
++    /* entropy coding */
++    CUH264_PTR(unsigned int) slot_bits;   /* mbn * SLOTS * SLOT_WORDS */
++    CUH264_PTR(unsigned short) slot_len;  /* mbn * SLOTS */
++    CUH264_PTR(unsigned int) hdr_bits;    /* (mbn + 1) * HDR_WORDS, entry mbn is the slice tail */
++    CUH264_PTR(unsigned short) hdr_len;   /* mbn + 1 */
++    CUH264_PTR(unsigned short) part_off;  /* mbn * PARTS, offsets inside the MB */
++    CUH264_PTR(unsigned int) mb_bits;     /* mbn + 1 */
++    CUH264_PTR(unsigned int) mb_off;      /* mbn + 1 (exclusive scan of mb_bits) */
++    CUH264_PTR(int) coded_idx;            /* mbn, inclusive max scan of coded MB indices */
++    CUH264_PTR(unsigned int) out_words;   /* bitstream, 32 bit words, MSB first */
++    CUH264_PTR(int) wf_sync;              /* wavefront: [0] row ticket, [1 + row] progress */
++
++    unsigned int sh_words[8];             /* slice header bits (MSB first) */
++    int sh_bits;
++    int out_words_cap;
++
++    int mbw, mbh, mbn;
++    int width, height;                    /* visible size */
++    int w16, h16;                         /* coded size */
++    int cur_pitch, curc_pitch;
++    int rec_pitch, recc_pitch;
++    int l1_w, l1_h, l1_pitch;
++    int l2_w, l2_h, l2_pitch;
++
++    int qp;            /* slice QP */
++    int slice_type;    /* 0 = P, 2 = I */
++    int lambda;        /* motion lambda for SAD/SATD costs */
++    int deblock;       /* 1 = in-loop deblocking enabled */
++    int aq;            /* 1 = per MB QP from qp_mb */
++    int first_p;       /* 1 = first P picture after an IDR (no temporal candidates) */
++    int mvp_pass;      /* number of the mvpred pass within the picture */
++    int reserved[5];
++} CUH264Params;
++
++#endif /* CUH264_COMMON_H */
+diff --git FFmpeg.orig/libavcodec/cuh264/cuh264_kernels.cu FFmpeg/libavcodec/cuh264/cuh264_kernels.cu
+new file mode 100644
+--- /dev/null
++++ FFmpeg/libavcodec/cuh264/cuh264_kernels.cu
+@@ -0,0 +1,2523 @@
++/*
++ * cuh264 - H.264 (Constrained Baseline, CAVLC) encoder on CUDA cores.
++ *
++ * All encoding stages run here: motion estimation, intra prediction,
++ * transform/quantisation, reconstruction, deblocking, half-pel
++ * interpolation and CAVLC entropy coding including bitstream packing.
++ *
++ * Compiled to PTX by clang with FFmpeg's compat/cuda/cuda_runtime.h
++ * (-nocudainc -nocudalib, sm_30, ptx60), the same way FFmpeg and
++ * jellyfin-ffmpeg build their CUDA filters. Therefore only clang builtins
++ * are used, no CUDA SDK headers, no warp intrinsics, no cooperative groups.
++ * The PTX is JIT compiled by the driver for the actual GPU (sm_61 GT 1030,
++ * sm_86 RTX 3090, ...).
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "cuh264_common.h"
++
++#ifndef __constant__
++#define __constant__ __attribute__((constant))
++#endif
++#ifndef __shared__
++#define __shared__ __attribute__((shared))
++#endif
++
++#define CUH264_TABLE __constant__ const
++#include "cuh264_tables.h"
++
++#define DEV static __device__ __inline__
++#define KERNEL extern "C" __global__
++
++#define INF_COST 0x3fffffff
++
++/* ------------------------------------------------------------------------ */
++/* constant tables                                                          */
++/* ------------------------------------------------------------------------ */
++
++/* 4x4 frame zig-zag scan: scan index -> raster index (row * 4 + col) */
++__constant__ const unsigned char zz4x4[16] = { 0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15 };
++
++/* luma4x4BlkIdx -> position in 4x4 block units */
++__constant__ const unsigned char blk_x[16] = { 0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3 };
++__constant__ const unsigned char blk_y[16] = { 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3 };
++/* raster position (by * 4 + bx) -> luma4x4BlkIdx */
++__constant__ const unsigned char blk_idx[16] = { 0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15 };
++
++__constant__ const int quant_mf[6][3] = {
++    { 13107, 5243, 8066 }, { 11916, 4660, 7490 }, { 10082, 4194, 6554 },
++    {  9362, 3647, 5825 }, {  8192, 3355, 5243 }, {  7282, 2893, 4559 },
++};
++__constant__ const int dequant_v[6][3] = {
++    { 10, 16, 13 }, { 11, 18, 14 }, { 13, 20, 16 },
++    { 14, 23, 18 }, { 16, 25, 20 }, { 18, 29, 23 },
++};
++/* raster position -> class of the quantisation tables */
++__constant__ const unsigned char pos_class[16] = { 0, 2, 0, 2, 2, 1, 2, 1, 0, 2, 0, 2, 2, 1, 2, 1 };
++
++__constant__ const unsigned char chroma_qp_tab[52] = {
++     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
++    20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 29, 30, 31, 32, 32, 33, 34, 34, 35, 35,
++    36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
++};
++
++/* x264 style decimation score by run of zeros */
++__constant__ const unsigned char decimate_tab[16] = { 3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++
++/* ------------------------------------------------------------------------ */
++/* small helpers                                                            */
++/* ------------------------------------------------------------------------ */
++
++DEV int imin(int a, int b) { return a < b ? a : b; }
++DEV int imax(int a, int b) { return a > b ? a : b; }
++DEV int iabs(int a) { return a < 0 ? -a : a; }
++DEV int clip3(int lo, int hi, int v) { return v < lo ? lo : (v > hi ? hi : v); }
++DEV int clip1(int v) { return clip3(0, 255, v); }
++DEV int median3(int a, int b, int c) { return imax(imin(a, b), imin(imax(a, b), c)); }
++
++DEV int mvpack(int x, int y) { return (int)(((unsigned)x & 0xffffu) | ((unsigned)y << 16)); }
++DEV int mvux(int m) { return (int)(short)(m & 0xffff); }
++DEV int mvuy(int m) { return m >> 16; }
++
++DEV int ue_bits(unsigned v) { return 2 * (31 - __builtin_clz(v + 1)) + 1; }
++DEV int se_bits(int v) { return ue_bits(v > 0 ? 2 * v - 1 : -2 * v); }
++
++DEV unsigned tid(void) { return threadIdx.x; }
++DEV unsigned bid(void) { return blockIdx.x; }
++DEV unsigned bdim(void) { return blockDim.x; }
++
++DEV void atomic_or_u32(unsigned *p, unsigned v) { __atomic_fetch_or(p, v, __ATOMIC_RELAXED); }
++DEV void atomic_add_u32(unsigned *p, unsigned v) { __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
++DEV int chroma_qp(int qp) { return chroma_qp_tab[clip3(0, 51, qp)]; }
++
++
++/* Small tables packed into immediates. Constant memory serialises accesses
++ * of a warp to different addresses (up to 16x for the zig-zag table); shift
++ * and mask on an immediate is a plain ALU operation. Values are generated
++ * from the tables above. */
++DEV int zz_of(int k) { return (int)((0xfeb7adc963258410ULL >> (4 * k)) & 15); }
++DEV int cls_of(int k) { return (int)((0x66886688u >> (2 * k)) & 3); }
++DEV int blkidx_of(int r) { return (int)((0xfebadc9876325410ULL >> (4 * r)) & 15); }
++DEV int blkx_of(int b) { return (int)((0x3232101032321010ULL >> (4 * b)) & 15); }
++DEV int blky_of(int b) { return (int)((0x3322332211001100ULL >> (4 * b)) & 15); }
++DEV int decimate_w(int run) { return run == 0 ? 3 : run < 3 ? 2 : run < 6 ? 1 : 0; }
++DEV int sel3(int c, int a0, int a1, int a2) { return c == 0 ? a0 : (c == 1 ? a1 : a2); }
++
++/* ---- SIMD within a register (exact) ----
++ * vabsdiff4 (PTX video instruction, sm_20+): sum of 4 byte absolute
++ * differences in one instruction, native on Kepler..Pascal (GT 1030: 7.5x
++ * faster than per byte code), still fast when emulated on Volta+.
++ * prmt: byte permute, used to assemble unaligned 32 bit words. */
++DEV unsigned vabsdiff4_add(unsigned a, unsigned b, unsigned c)
++{
++    unsigned d;
++    asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
++    return d;
++}
++
++DEV unsigned prmt(unsigned lo, unsigned hi, unsigned sel)
++{
++    unsigned d;
++    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(lo), "r"(hi), "r"(sel));
++    return d;
++}
++
++/* selector extracting the 4 bytes starting at byte (off & 3) of lo:hi */
++DEV unsigned prmt_sel(int off) { return 0x3210u + (unsigned)(off & 3) * 0x1111u; }
++
++/* exact (a + b + 1) >> 1 for 4 packed bytes (no carries between bytes) */
++DEV unsigned avg4(unsigned a, unsigned b) { return (a | b) - (((a ^ b) >> 1) & 0x7f7f7f7fu); }
++
++DEV unsigned shfl_xor(unsigned v, int lane_mask)
++{
++    unsigned d;
++    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=r"(d) : "r"(v), "r"(lane_mask));
++    return d;
++}
++
++/* lane src of the warp */
++DEV unsigned shfl_idx(unsigned v, int src)
++{
++    unsigned d;
++    asm volatile("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=r"(d) : "r"(v), "r"(src));
++    return d;
++}
++
++/* value of lane + delta (own value past lane 31) */
++DEV unsigned shfl_down(unsigned v, int delta)
++{
++    unsigned d;
++    asm volatile("shfl.sync.down.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=r"(d) : "r"(v), "r"(delta));
++    return d;
++}
++
++/* bit mask of the lanes with pred != 0 (all 32 lanes must execute it) */
++DEV unsigned ballot(int pred)
++{
++    unsigned r;
++    asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.s32 p, %1, 0;\n\tvote.sync.ballot.b32 %0, p, 0xffffffff;\n\t}"
++                 : "=r"(r) : "r"(pred));
++    return r;
++}
++
++/* x264 style decimation score from the mask of non-zero coefficients in scan
++ * order (bit i = position i), for blocks whose levels are all +-1: every
++ * non-zero coefficient adds the weight of the run of zeros below it (down to
++ * the next non-zero one or to start). Same result as walking the levels. */
++DEV int dec_score_mask(unsigned m, int start)
++{
++    int score = 0;
++    while (m) {
++        int i = 31 - __builtin_clz(m);
++        m &= ~(1u << i);
++        int next = m ? 31 - __builtin_clz(m) : start - 1;
++        score += decimate_w(i - next - 1);
++    }
++    return score;
++}
++
++/* sum over the 16 lanes of a half warp (all 32 lanes must execute it) */
++DEV unsigned reduce16(unsigned v)
++{
++    v += shfl_xor(v, 8);
++    v += shfl_xor(v, 4);
++    v += shfl_xor(v, 2);
++    v += shfl_xor(v, 1);
++    return v;
++}
++
++/* barrier for the lanes of a warp (warp synchronous shared memory) */
++DEV void syncwarp(void) { asm volatile("bar.warp.sync 0xffffffff;" ::: "memory"); }
++
++/* minimum over the whole warp, result in every lane */
++DEV unsigned warp_min(unsigned v)
++{
++#pragma unroll
++    for (int m = 16; m >= 1; m >>= 1) {
++        unsigned o = shfl_xor(v, m);
++        v = o < v ? o : v;
++    }
++    return v;
++}
++
++/* 4 bytes at an arbitrary address, read as two aligned words */
++DEV unsigned ld4u(const unsigned char *p)
++{
++    const unsigned *w = (const unsigned *)((unsigned long long)p & ~3ull);
++    return prmt(w[0], w[1], prmt_sel((int)((unsigned long long)p & 3)));
++}
++
++/* motion vector range (quarter pel) keeping every access inside the padding
++ * and inside the level limits (vertical +-512, horizontal +-2048) */
++DEV void mv_range(const CUH264Params &p, int mx, int my, int *xmin, int *xmax, int *ymin, int *ymax)
++{
++    *xmin = imax(4 * (-CUH264_PADY + 1 - 16 * mx), -8192);
++    *xmax = imin(4 * (p.w16 + CUH264_PADY - 18 - 16 * mx), 8191);
++    *ymin = imax(4 * (-CUH264_PADY + 1 - 16 * my), -2048);
++    *ymax = imin(4 * (p.h16 + CUH264_PADY - 18 - 16 * my), 2047);
++}
++
++DEV int mv_in_range(const CUH264Params &p, int mx, int my, int x, int y)
++{
++    int x0, x1, y0, y1;
++    mv_range(p, mx, my, &x0, &x1, &y0, &y1);
++    return x >= x0 && x <= x1 && y >= y0 && y <= y1;
++}
++
++/* Every quarter sample is the rounded average of two samples of the planes
++ * F (0), HH (1), HV (2), HC (3), possibly shifted by one column / row
++ * (identical samples for full and half positions). Per fraction:
++ * plane A, dxA, dyA, plane B, dxB, dyB. Lets the inner loops run without
++ * branches: s = (A[o] + B[o] + 1) >> 1. */
++__constant__ const signed char qpel_pairs[16][6] = {
++    { 0, 0, 0, 0, 0, 0 }, { 0, 0, 0, 1, 0, 0 }, { 1, 0, 0, 1, 0, 0 }, { 0, 1, 0, 1, 0, 0 },
++    { 0, 0, 0, 2, 0, 0 }, { 1, 0, 0, 2, 0, 0 }, { 1, 0, 0, 3, 0, 0 }, { 1, 0, 0, 2, 1, 0 },
++    { 2, 0, 0, 2, 0, 0 }, { 2, 0, 0, 3, 0, 0 }, { 3, 0, 0, 3, 0, 0 }, { 3, 0, 0, 2, 1, 0 },
++    { 0, 0, 1, 2, 0, 0 }, { 2, 0, 0, 1, 0, 1 }, { 3, 0, 0, 1, 0, 1 }, { 2, 1, 0, 1, 0, 1 },
++};
++
++struct QPel {
++    const unsigned char *a, *b;
++};
++
++/* Reference plane by index, as a ?: chain on the parameters. Careful: with
++ * an index that varies inside an unrolled loop clang may turn this into an
++ * indexed load from a local copy of the whole parameter block (me_sub was
++ * 6x slower that way); load the planes with constant indices there. */
++DEV const unsigned char *ref_plane(const CUH264Params &p, int i)
++{
++    return i == 0 ? p.ref_y : i == 1 ? p.ref_hh : i == 2 ? p.ref_hv : p.ref_hc;
++}
++
++/* the two sample pointers of a quarter pel position (no local pointer
++ * array: selection in registers) */
++DEV QPel qpel_setup_ref(const CUH264Params &p, int fx, int fy)
++{
++    const signed char *q = qpel_pairs[fy * 4 + fx];
++    QPel r;
++    r.a = ref_plane(p, q[0]) + q[2] * p.rec_pitch + q[1];
++    r.b = ref_plane(p, q[3]) + q[5] * p.rec_pitch + q[4];
++    return r;
++}
++
++/* SATD of a 4x4 difference block (raster), halved like x264 */
++DEV int satd4x4(const int *d)
++{
++    int m[16];
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++        int t0 = d[i * 4 + 0] + d[i * 4 + 1], t1 = d[i * 4 + 0] - d[i * 4 + 1];
++        int t2 = d[i * 4 + 2] + d[i * 4 + 3], t3 = d[i * 4 + 2] - d[i * 4 + 3];
++        m[i * 4 + 0] = t0 + t2; m[i * 4 + 1] = t1 + t3;
++        m[i * 4 + 2] = t0 - t2; m[i * 4 + 3] = t1 - t3;
++    }
++    /* last butterfly stage folded: |a + b| + |a - b| = 2 max(|a|, |b|), so
++     * the sum of max() is exactly the halved sum of |coefficients| */
++    int s = 0;
++#pragma unroll
++    for (int j = 0; j < 4; j++) {
++        int t0 = m[0 + j] + m[4 + j], t1 = m[0 + j] - m[4 + j];
++        int t2 = m[8 + j] + m[12 + j], t3 = m[8 + j] - m[12 + j];
++        s += imax(iabs(t0), iabs(t2)) + imax(iabs(t1), iabs(t3));
++    }
++    return s;
++}
++
++/* forward core transform (8.5.12 inverse) Y = Cf X Cf^T, in place, raster */
++DEV void fdct4x4(int *d)
++{
++    for (int i = 0; i < 4; i++) {
++        int *r = d + i * 4;
++        int s03 = r[0] + r[3], d03 = r[0] - r[3], s12 = r[1] + r[2], d12 = r[1] - r[2];
++        r[0] = s03 + s12; r[1] = 2 * d03 + d12; r[2] = s03 - s12; r[3] = d03 - 2 * d12;
++    }
++    for (int j = 0; j < 4; j++) {
++        int s03 = d[j] + d[12 + j], d03 = d[j] - d[12 + j];
++        int s12 = d[4 + j] + d[8 + j], d12 = d[4 + j] - d[8 + j];
++        d[j] = s03 + s12; d[4 + j] = 2 * d03 + d12; d[8 + j] = s03 - s12; d[12 + j] = d03 - 2 * d12;
++    }
++}
++
++/* inverse transform 8.5.12.2, rows first then columns, returns residual */
++DEV void idct4x4(int *d)
++{
++    for (int i = 0; i < 4; i++) {
++        int *r = d + i * 4;
++        int e0 = r[0] + r[2], e1 = r[0] - r[2];
++        int e2 = (r[1] >> 1) - r[3], e3 = r[1] + (r[3] >> 1);
++        r[0] = e0 + e3; r[1] = e1 + e2; r[2] = e1 - e2; r[3] = e0 - e3;
++    }
++    for (int j = 0; j < 4; j++) {
++        int g0 = d[j] + d[8 + j], g1 = d[j] - d[8 + j];
++        int g2 = (d[4 + j] >> 1) - d[12 + j], g3 = d[4 + j] + (d[12 + j] >> 1);
++        d[j] = (g0 + g3 + 32) >> 6; d[4 + j] = (g1 + g2 + 32) >> 6;
++        d[8 + j] = (g1 - g2 + 32) >> 6; d[12 + j] = (g0 - g3 + 32) >> 6;
++    }
++}
++
++/* 4x4 Hadamard used by the Intra16x16 DC transform (both directions) */
++DEV void hadamard4x4(int *d)
++{
++    for (int i = 0; i < 4; i++) {
++        int *r = d + i * 4;
++        int t0 = r[0] + r[1], t1 = r[0] - r[1], t2 = r[2] + r[3], t3 = r[2] - r[3];
++        r[0] = t0 + t2; r[1] = t0 - t2; r[2] = t1 - t3; r[3] = t1 + t3;
++    }
++    for (int j = 0; j < 4; j++) {
++        int t0 = d[j] + d[4 + j], t1 = d[j] - d[4 + j];
++        int t2 = d[8 + j] + d[12 + j], t3 = d[8 + j] - d[12 + j];
++        d[j] = t0 + t2; d[4 + j] = t0 - t2; d[8 + j] = t1 - t3; d[12 + j] = t1 + t3;
++    }
++}
++
++/* |w| <= 16 * 9180 / 2 (luma DC), mf <= 13107, f < 2^24: fits in 32 bit unsigned */
++DEV int quant1(int w, int mf, int qbits, int f)
++{
++    unsigned a = (unsigned)iabs(w);
++    int l = (int)((a * (unsigned)mf + (unsigned)f) >> qbits);
++    l = imin(l, CUH264_MAX_LEVEL);
++    return w < 0 ? -l : l;
++}
++
++/* scaling of one coefficient, 8.5.12.1, flat scaling matrices */
++DEV int dequant1(int c, int qp, int cls)
++{
++    int ls = 16 * sel3(cls, dequant_v[qp % 6][0], dequant_v[qp % 6][1], dequant_v[qp % 6][2]);
++    int q6 = qp / 6;
++    if (q6 >= 4)
++        return (c * ls) << (q6 - 4);
++    return (c * ls + (1 << (3 - q6))) >> (4 - q6);
++}
++
++/* ------------------------------------------------------------------------ */
++/* bit writer (MSB first, 32 bit words)                                     */
++/* ------------------------------------------------------------------------ */
++
++struct BW {
++    unsigned *buf;
++    int cap, w;
++    unsigned long long acc;
++    int n, total, ovf;
++};
++
++DEV void bw_init(BW &b, unsigned *buf, int cap)
++{
++    b.buf = buf; b.cap = cap; b.w = 0; b.acc = 0; b.n = 0; b.total = 0; b.ovf = 0;
++}
++
++DEV void bw_put(BW &b, unsigned v, int n)
++{
++    if (n <= 0)
++        return;
++    if (n < 32)
++        v &= (1u << n) - 1;
++    b.acc = (b.acc << n) | v;
++    b.n += n;
++    b.total += n;
++    if (b.n >= 32) {
++        b.n -= 32;
++        unsigned word = (unsigned)(b.acc >> b.n);
++        if (b.w < b.cap)
++            b.buf[b.w] = word;
++        else
++            b.ovf = 1;
++        b.w++;
++        b.acc = b.n ? (b.acc & ((1ull << b.n) - 1)) : 0;
++    }
++}
++
++DEV void bw_flush(BW &b)
++{
++    if (b.n > 0) {
++        unsigned word = (unsigned)(b.acc << (32 - b.n));
++        if (b.w < b.cap)
++            b.buf[b.w] = word;
++        else
++            b.ovf = 1;
++        b.w++;
++        b.n = 0;
++        b.acc = 0;
++    }
++}
++
++DEV void bw_ue(BW &b, unsigned v)
++{
++    unsigned x = v + 1;
++    int len = 32 - __builtin_clz(x);
++    bw_put(b, 0, len - 1);
++    bw_put(b, x, len);
++}
++
++DEV void bw_se(BW &b, int v) { bw_ue(b, v > 0 ? 2 * v - 1 : -2 * v); }
++
++/* residual_block_cavlc(), 7.3.5.3.2 / 9.2. c[] holds the coefficients in
++ * scan order (coeffLevel[0..maxnum-1]). */
++DEV void cavlc_residual(BW &b, const short *c, int maxnum, int nC)
++{
++    int lev[16], pos[16];
++    int total = 0;
++    for (int i = maxnum - 1; i >= 0; i--) {
++        if (c[i]) {
++            lev[total] = c[i];
++            pos[total] = i;
++            total++;
++        }
++    }
++    int t1 = 0;
++    while (t1 < total && t1 < 3 && (lev[t1] == 1 || lev[t1] == -1))
++        t1++;
++
++    if (nC == -1) {
++        bw_put(b, cuh264_cdc_coeff_token_bits[total * 4 + t1], cuh264_cdc_coeff_token_len[total * 4 + t1]);
++    } else {
++        int tab = nC < 2 ? 0 : nC < 4 ? 1 : nC < 8 ? 2 : 3;
++        bw_put(b, cuh264_coeff_token_bits[tab][total * 4 + t1], cuh264_coeff_token_len[tab][total * 4 + t1]);
++    }
++    if (!total)
++        return;
++
++    for (int k = 0; k < t1; k++)
++        bw_put(b, lev[k] < 0, 1);
++
++    int sl = (total > 10 && t1 < 3) ? 1 : 0;
++    for (int k = t1; k < total; k++) {
++        int l = lev[k];
++        int code = l > 0 ? 2 * l - 2 : -2 * l - 1;
++        if (k == t1 && t1 < 3)
++            code -= 2;
++        if (sl == 0) {
++            if (code < 14) {
++                bw_put(b, 1, code + 1);
++            } else if (code < 30) {
++                bw_put(b, 1, 15);
++                bw_put(b, code - 14, 4);
++            } else {
++                bw_put(b, 1, 16);
++                bw_put(b, code - 30, 12);
++            }
++        } else {
++            if (code < (15 << sl)) {
++                bw_put(b, 1, (code >> sl) + 1);
++                bw_put(b, code & ((1 << sl) - 1), sl);
++            } else {
++                bw_put(b, 1, 16);
++                bw_put(b, code - (15 << sl), 12);
++            }
++        }
++        if (sl == 0)
++            sl = 1;
++        if (iabs(l) > (3 << (sl - 1)) && sl < 6)
++            sl++;
++    }
++
++    if (total < maxnum) {
++        int tz = pos[0] + 1 - total;
++        if (nC == -1)
++            bw_put(b, cuh264_cdc_total_zeros_bits[total - 1][tz], cuh264_cdc_total_zeros_len[total - 1][tz]);
++        else
++            bw_put(b, cuh264_total_zeros_bits[total - 1][tz], cuh264_total_zeros_len[total - 1][tz]);
++        int zl = tz;
++        for (int k = 0; k < total - 1 && zl > 0; k++) {
++            int run = pos[k] - pos[k + 1] - 1;
++            int ti = (zl > 7 ? 7 : zl) - 1;
++            bw_put(b, cuh264_run_bits[ti][run], cuh264_run_len[ti][run]);
++            zl -= run;
++        }
++    }
++}
++
++/* copy nbits from src (MSB first words) to dst at bit offset, dst zeroed */
++DEV void copy_bits(unsigned *dst, unsigned bitoff, const unsigned *src, int nbits)
++{
++    int nw = (nbits + 31) >> 5;
++    unsigned w = bitoff >> 5, s = bitoff & 31;
++    for (int k = 0; k < nw; k++) {
++        unsigned v = src[k];
++        if (k == nw - 1 && (nbits & 31))
++            v &= ~0u << (32 - (nbits & 31));
++        if (!v)
++            continue;
++        if (s == 0) {
++            atomic_or_u32(dst + w + k, v);
++        } else {
++            atomic_or_u32(dst + w + k, v >> s);
++            unsigned lo = v << (32 - s);
++            if (lo)
++                atomic_or_u32(dst + w + k + 1, lo);
++        }
++    }
++}
++
++/* ------------------------------------------------------------------------ */
++/* input conversion and source pyramid                                      */
++/* ------------------------------------------------------------------------ */
++
++/* 4 source pixels from column x on, the last column replicated; aligned:
++ * base pointer and pitch are multiples of 4 */
++DEV unsigned src_word(const unsigned char *row, int x, int width, int aligned)
++{
++    if (aligned && x + 3 < width)
++        return *(const unsigned *)(row + x);
++    unsigned v = 0;
++    for (int j = 0; j < 4; j++)
++        v |= (unsigned)row[imin(x + j, width - 1)] << (8 * j);
++    return v;
++}
++
++/* the 4 pixels from the word aligned column xw on, clamped to the picture
++ * (w16 is a multiple of 4, so a word lies completely in- or outside):
++ * branch free, one load, so the loads of all rows can be in flight at once */
++DEV unsigned hp_word(const unsigned char *row, int xw, int w16)
++{
++    unsigned v = *(const unsigned *)(row + clip3(0, w16 - 4, xw));
++    return prmt(v, 0, xw < 0 ? 0x0000u : (xw > w16 - 4 ? 0x3333u : 0x3210u));
++}
++
++/* Input picture -> current planes padded to whole MBs (right/bottom edge
++ * pixels replicated) plus the 1/2 and 1/4 resolution luma for the motion
++ * search. nv12: src_u = interleaved UV plane. 64 threads per MB, 4 MBs per
++ * block; a thread moves 4 luma pixels, the downscaling runs on registers
++ * via warp shuffles. */
++KERNEL void cuh264_load(CUH264Params p, const unsigned char *src_y, const unsigned char *src_u,
++                        const unsigned char *src_v, int pitch_y, int pitch_c, int nv12, int aligned)
++{
++    int mb = bid() * 4 + (tid() >> 6), t = tid() & 63;
++    if (mb >= p.mbw * p.mbh)
++        return; /* two whole warps */
++    int mx = mb % p.mbw, my = mb / p.mbw;
++    int r = t >> 2, w = t & 3;
++    int x = 16 * mx + 4 * w, y = 16 * my + r;
++    unsigned v = src_word(src_y + imin(y, p.height - 1) * pitch_y, x, p.width, aligned);
++    *(unsigned *)(p.cur_y + y * p.cur_pitch + x) = v;
++
++    /* 1/2 resolution: 16 bit lanes with the horizontal pair sums, the row
++     * below is 4 lanes further (valid for even rows) */
++    unsigned h = (v & 0x00ff00ffu) + ((v >> 8) & 0x00ff00ffu);
++    unsigned l1 = ((h + shfl_down(h, 4) + 0x00020002u) >> 2) & 0x00ff00ffu;
++    unsigned l1n = shfl_down(l1, 1);
++    if ((r & 1) == 0 && (w & 1) == 0)
++        *(unsigned *)(p.l1_cur + (8 * my + (r >> 1)) * p.l1_pitch + 8 * mx + 2 * w) = prmt(l1, l1n, 0x6420);
++    /* 1/4 resolution from the rounded 1/2 resolution (valid for rows % 4 == 0) */
++    unsigned hs = (l1 & 0xffffu) + (l1 >> 16);
++    unsigned l2 = (hs + shfl_down(hs, 8) + 2) >> 2;
++    unsigned l2w = l2 | (shfl_down(l2, 1) << 8) | (shfl_down(l2, 2) << 16) | (shfl_down(l2, 3) << 24);
++    if ((r & 3) == 0 && w == 0)
++        *(unsigned *)(p.l2_cur + (4 * my + (r >> 2)) * p.l2_pitch + 4 * mx) = l2w;
++
++    /* chroma: 8 rows x 2 words of U and V per MB, in the second warp */
++    if (t >= 32 && t < 48) {
++        int c = t - 32, cr = c >> 1;
++        int cwd = (p.width + 1) >> 1, chg = (p.height + 1) >> 1;
++        int cx = 8 * mx + 4 * (c & 1), cy = 8 * my + cr;
++        int scy = imin(cy, chg - 1);
++        unsigned u, vv;
++        if (nv12) {
++            const unsigned char *row = src_u + scy * pitch_c;
++            if (aligned && cx + 3 < cwd) {
++                unsigned a0 = *(const unsigned *)(row + 2 * cx), a1 = *(const unsigned *)(row + 2 * cx + 4);
++                u = prmt(a0, a1, 0x6420);
++                vv = prmt(a0, a1, 0x7531);
++            } else {
++                u = vv = 0;
++                for (int j = 0; j < 4; j++) {
++                    int sx = imin(cx + j, cwd - 1);
++                    u |= (unsigned)row[2 * sx] << (8 * j);
++                    vv |= (unsigned)row[2 * sx + 1] << (8 * j);
++                }
++            }
++        } else {
++            u = src_word(src_u + scy * pitch_c, cx, cwd, aligned);
++            vv = src_word(src_v + scy * pitch_c, cx, cwd, aligned);
++        }
++        *(unsigned *)(p.cur_u + cy * p.curc_pitch + cx) = u;
++        *(unsigned *)(p.cur_v + cy * p.curc_pitch + cx) = vv;
++    }
++}
++
++/* Intra complexity estimate (SATD against DC prediction from source
++ * neighbours). Used by rate control for I pictures and for scene cuts.
++ * One warp per MB (lane = 4x4 block), 4 MBs per block, one atomic per
++ * block (integer sum: the order does not matter). */
++KERNEL void cuh264_intra_cost(CUH264Params p)
++{
++    __shared__ unsigned part[4];
++    int lane = tid() & 31, wi = tid() >> 5;
++    int mb = bid() * 4 + wi;
++    unsigned contrib = 0;
++    if (mb < p.mbn) { /* whole warp */
++        int mx = mb % p.mbw, my = mb / p.mbw;
++        const unsigned char *src = p.cur_y + 16 * my * p.cur_pitch + 16 * mx;
++        /* DC from the row above (4 words, byte sums) and the left column */
++        unsigned s = 0;
++        if (my > 0 && lane < 4)
++            s += vabsdiff4_add(((const unsigned *)(src - p.cur_pitch))[lane], 0, 0);
++        if (mx > 0 && lane < 16)
++            s += src[lane * p.cur_pitch - 1];
++        s = reduce16(s);
++        int n = (my > 0 ? 16 : 0) + (mx > 0 ? 16 : 0);
++        int dc = n ? ((int)s + n / 2) / n : 128;
++        unsigned sd = 0;
++        if (lane < 16) {
++            int bx = 4 * (lane & 3), by = 4 * (lane >> 2);
++            int d[16];
++#pragma unroll
++            for (int i = 0; i < 4; i++) {
++                unsigned cv = *(const unsigned *)(src + (by + i) * p.cur_pitch + bx);
++#pragma unroll
++                for (int j = 0; j < 4; j++)
++                    d[4 * i + j] = (int)((cv >> (8 * j)) & 255) - dc;
++            }
++            sd = satd4x4(d);
++        }
++        sd = reduce16(sd);
++        contrib = sd + 2 * p.lambda;
++    }
++    if (lane == 0)
++        part[wi] = contrib;
++    __syncthreads();
++    if (tid() == 0)
++        atomic_add_u32(p.stats + CUH264_STAT_INTRA, part[0] + part[1] + part[2] + part[3]);
++}
++
++/* ------------------------------------------------------------------------ */
++/* motion estimation                                                        */
++/* ------------------------------------------------------------------------ */
++
++/* Level 2 (1/4 resolution): exhaustive search +-CUH264_ME_L2_RANGE.
++ * One block (128 threads) per macroblock. Thread = (column dx, group of 5
++ * rows dy): every window row is fetched once and serves up to 4
++ * candidates. Key (cost << 10 | raster index) as a block wide minimum. */
++KERNEL void cuh264_me_l2(CUH264Params p)
++{
++    /* search window: rows by-12 .. by+15, bytes bx-12 .. bx+19 (8 words) */
++    __shared__ unsigned win[28][8];
++    __shared__ unsigned wbest[4];
++    int mb = bid(), t = tid();
++    int mx = mb % p.mbw, my = mb / p.mbw;
++    int bx = 4 * mx, by = 4 * my;
++    const int R = CUH264_ME_L2_RANGE, D = 2 * CUH264_ME_L2_RANGE + 1;
++    const unsigned *plane = (const unsigned *)p.l2_prev;
++    int wp = p.l2_pitch >> 2;
++    {
++        /* rows / words outside the plane are only used by skipped candidates */
++        int r = t >> 3, w = t & 7;
++        unsigned v0 = plane[clip3(0, p.l2_h - 1, by - R + r) * wp + clip3(0, wp - 1, mx - 3 + w)];
++        unsigned v1 = 0;
++        if (t < 28 * 8 - 128)
++            v1 = plane[clip3(0, p.l2_h - 1, by - R + 16 + r) * wp + clip3(0, wp - 1, mx - 3 + w)];
++        win[r][w] = v0;
++        if (t < 28 * 8 - 128)
++            win[16 + r][w] = v1;
++    }
++    const unsigned *cp = (const unsigned *)(p.l2_cur + by * p.l2_pitch) + mx;
++    unsigned c0 = cp[0], c1 = cp[wp], c2 = cp[2 * wp], c3 = cp[3 * wp];
++    __syncthreads();
++
++    unsigned kmin = 0xffffffffu;
++    if (t < D * 5) {
++        int dxi = t % D, g = t / D; /* candidates dy + R = 5g .. 5g+4 */
++        int dx = dxi - R, x = bx + dx;
++        int xok = x >= 0 && x <= p.l2_w - 4;
++        int wo = dxi >> 2;
++        unsigned sel = prmt_sel(dxi);
++        unsigned s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0;
++#pragma unroll
++        for (int i = 0; i < 8; i++) {
++            const unsigned *wr = win[5 * g + i];
++            unsigned v = prmt(wr[wo], wr[wo + 1], sel);
++            /* window row 5g + i is row i - j of candidate j */
++            if (i < 4) s0 = vabsdiff4_add(i == 0 ? c0 : i == 1 ? c1 : i == 2 ? c2 : c3, v, s0);
++            if (i >= 1 && i < 5) s1 = vabsdiff4_add(i == 1 ? c0 : i == 2 ? c1 : i == 3 ? c2 : c3, v, s1);
++            if (i >= 2 && i < 6) s2 = vabsdiff4_add(i == 2 ? c0 : i == 3 ? c1 : i == 4 ? c2 : c3, v, s2);
++            if (i >= 3 && i < 7) s3 = vabsdiff4_add(i == 3 ? c0 : i == 4 ? c1 : i == 5 ? c2 : c3, v, s3);
++            if (i >= 4) s4 = vabsdiff4_add(i == 4 ? c0 : i == 5 ? c1 : i == 6 ? c2 : c3, v, s4);
++        }
++        int bxb = se_bits(16 * dx);
++#pragma unroll
++        for (int j = 0; j < 5; j++) {
++            int dy = 5 * g + j - R, y = by + dy;
++            unsigned sad = j == 0 ? s0 : j == 1 ? s1 : j == 2 ? s2 : j == 3 ? s3 : s4;
++            if (xok && y >= 0 && y <= p.l2_h - 4) {
++                int cost = 16 * (int)sad + p.lambda * (bxb + se_bits(16 * dy));
++                unsigned key = ((unsigned)cost << 10) | (unsigned)((5 * g + j) * D + dxi);
++                kmin = key < kmin ? key : kmin;
++            }
++        }
++    }
++    kmin = warp_min(kmin);
++    if ((t & 31) == 0)
++        wbest[t >> 5] = kmin;
++    __syncthreads();
++    if (t == 0) {
++        unsigned best = wbest[0];
++        for (int i = 1; i < 4; i++)
++            best = wbest[i] < best ? wbest[i] : best;
++        int c = best == 0xffffffffu ? (R * D + R) : (int)(best & 1023);
++        p.mv_l2[mb] = mvpack(c % D - R, c / D - R);
++    }
++}
++
++/* Level 1 (1/2 resolution): refine +-2 around the scaled L2 vector and test
++ * neighbour / temporal candidates. One warp per MB (lane = candidate),
++ * ML1_WARPS MBs per block, warp synchronous. */
++#define ML1_WARPS 4
++KERNEL void cuh264_me_l1(CUH264Params p)
++{
++    /* window around the grid centre: 12 rows, 5 words (covers +-2) */
++    __shared__ unsigned win_s[ML1_WARPS][12][5];
++    __shared__ unsigned cw_s[ML1_WARPS][16];
++    int t = tid() & 31, wi = tid() >> 5;
++    int mb = bid() * ML1_WARPS + wi;
++    if (mb >= p.mbw * p.mbh)
++        return; /* whole warp */
++    unsigned (*win)[5] = win_s[wi];
++    unsigned *cw = cw_s[wi];
++    int mx = mb % p.mbw, my = mb / p.mbw;
++    int bx = 8 * mx, by = 8 * my;
++    int wp = p.l1_pitch >> 2;
++    const unsigned *plane = (const unsigned *)p.l1_prev;
++    int c0 = p.mv_l2[mb];
++    int gx = 2 * mvux(c0), gy = 2 * mvuy(c0);
++    int wx = (bx + gx - 2) >> 2, wy = by + gy - 2; /* first window word / row */
++    {
++        unsigned v0, v1 = 0, cv = 0;
++        int i1 = t + 32;
++        v0 = plane[clip3(0, p.l1_h - 1, wy + t / 5) * wp + clip3(0, wp - 1, wx + t % 5)];
++        if (i1 < 60)
++            v1 = plane[clip3(0, p.l1_h - 1, wy + i1 / 5) * wp + clip3(0, wp - 1, wx + i1 % 5)];
++        if (t < 16)
++            cv = ((const unsigned *)(p.l1_cur + (by + (t >> 1)) * p.l1_pitch))[2 * mx + (t & 1)];
++        win[t / 5][t % 5] = v0;
++        if (i1 < 60)
++            win[i1 / 5][i1 % 5] = v1;
++        if (t < 16)
++            cw[t] = cv;
++    }
++
++    int cx = gx, cy = gy;
++    int valid = 1;
++    if (t < 25) {
++        cx += t % 5 - 2;
++        cy += t / 5 - 2;
++    } else if (t == 25) {
++        cx = cy = 0;
++    } else if (t < 30) {
++        int n = -1;
++        if (t == 26 && mx > 0) n = mb - 1;
++        if (t == 27 && my > 0) n = mb - p.mbw;
++        if (t == 28 && mx < p.mbw - 1) n = mb + 1;
++        if (t == 29 && my < p.mbh - 1) n = mb + p.mbw;
++        if (n < 0) valid = 0;
++        else { cx = 2 * mvux(p.mv_l2[n]); cy = 2 * mvuy(p.mv_l2[n]); }
++    } else if (t == 30) {
++        int m = p.first_p ? 0 : p.mv_prev[mb];
++        cx = (mvux(m) + 4) >> 3;
++        cy = (mvuy(m) + 4) >> 3;
++    } else {
++        valid = 0;
++    }
++    int x = bx + cx, y = by + cy;
++    if (x < 0 || y < 0 || x > p.l1_w - 8 || y > p.l1_h - 8)
++        valid = 0;
++    syncwarp();
++    unsigned key = 0xffffffffu;
++    if (valid) {
++        unsigned sad = 0;
++        if (t < 25) {
++            int o = x - 4 * wx, wo = o >> 2, r0 = y - wy;
++            unsigned sel = prmt_sel(o);
++            for (int i = 0; i < 8; i++) {
++                const unsigned *wr = win[r0 + i];
++                sad = vabsdiff4_add(cw[2 * i], prmt(wr[wo], wr[wo + 1], sel), sad);
++                sad = vabsdiff4_add(cw[2 * i + 1], prmt(wr[wo + 1], wr[wo + 2], sel), sad);
++            }
++        } else {
++            const unsigned char *r = p.l1_prev + y * p.l1_pitch + x;
++            for (int i = 0; i < 8; i++) {
++                sad = vabsdiff4_add(cw[2 * i], ld4u(r + i * p.l1_pitch), sad);
++                sad = vabsdiff4_add(cw[2 * i + 1], ld4u(r + i * p.l1_pitch + 4), sad);
++            }
++        }
++        int cost = 4 * (int)sad + p.lambda * (se_bits(8 * cx) + se_bits(8 * cy));
++        key = ((unsigned)cost << 6) | (unsigned)t;
++    }
++    key = warp_min(key);
++    if (key == 0xffffffffu) {
++        if (t == 0)
++            p.mv_l1[mb] = 0;
++    } else if (t == (int)(key & 63))
++        p.mv_l1[mb] = mvpack(cx, cy);
++}
++
++/* approximate mv predictor (median of left, top, top-right) of a packed field */
++DEV void approx_mvp(const CUH264Params &p, const int *field, int scale, int mx, int my, int *px, int *py)
++{
++    int mb = my * p.mbw + mx;
++    int a = mx > 0 ? field[mb - 1] : 0;
++    int b = my > 0 ? field[mb - p.mbw] : a;
++    int c = (my > 0 && mx < p.mbw - 1) ? field[mb - p.mbw + 1] : (my > 0 && mx > 0 ? field[mb - p.mbw - 1] : a);
++    *px = scale * median3(mvux(a), mvux(b), mvux(c));
++    *py = scale * median3(mvuy(a), mvuy(b), mvuy(c));
++}
++
++/* SAD of a 16 pixel row given as 4 words against reference bytes at r */
++DEV unsigned sad_row16r(unsigned c0, unsigned c1, unsigned c2, unsigned c3, const unsigned char *r)
++{
++    const unsigned *w = (const unsigned *)((unsigned long long)r & ~3ull);
++    unsigned sel = prmt_sel((int)((unsigned long long)r & 3));
++    unsigned w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3], w4 = w[4];
++    unsigned s = vabsdiff4_add(c0, prmt(w0, w1, sel), 0);
++    s = vabsdiff4_add(c1, prmt(w1, w2, sel), s);
++    s = vabsdiff4_add(c2, prmt(w2, w3, sel), s);
++    return vabsdiff4_add(c3, prmt(w3, w4, sel), s);
++}
++
++/* Level 0 (full resolution, integer pel) on the reconstructed reference.
++ * 16 candidates (3x3 grid around the scaled L1 result, spatial / temporal
++ * predictors) followed by up to two 3x3 refinement steps.
++ * One warp per MB, ML0_WARPS MBs per block: lane = (candidate parity, row),
++ * the two half warps rate two candidates at a time; the current row stays
++ * in registers, the window around the grid centre in shared memory. */
++#define ML0_WARPS 4
++KERNEL __attribute__((launch_bounds(32 * ML0_WARPS, 8))) void cuh264_me_l0(CUH264Params p)
++{
++    __shared__ unsigned win[ML0_WARPS][22][8]; /* reference window: grid centre +-3 */
++    int lane = tid() & 31, wi = tid() >> 5;
++    int mb = bid() * ML0_WARPS + wi;
++    if (mb >= p.mbw * p.mbh)
++        return; /* whole warp */
++    int mx = mb % p.mbw, my = mb / p.mbw;
++    const int rp = p.rec_pitch;
++    int half = lane >> 4, row = lane & 15;
++    int xmin, xmax, ymin, ymax;
++    mv_range(p, mx, my, &xmin, &xmax, &ymin, &ymax);
++    int fxmin = (xmin + 3) >> 2, fxmax = xmax >> 2, fymin = (ymin + 3) >> 2, fymax = ymax >> 2;
++    int pmx, pmy;
++    approx_mvp(p, p.mv_l1, 8, mx, my, &pmx, &pmy);
++
++    /* Window around the clipped grid centre covering the 3x3 grid and two
++     * refinement steps. Clipping is monotonic, so all clipped grid
++     * candidates lie within +-1 of the clipped centre. Positions outside the
++     * padded plane are clamped; only out of range candidates would use them. */
++    int c1 = p.mv_l1[mb];
++    int gx = clip3(fxmin, fxmax, 2 * mvux(c1)), gy = clip3(fymin, fymax, 2 * mvuy(c1));
++    int X0 = 16 * mx + gx - 3, Y0 = 16 * my + gy - 3, wx = X0 >> 2;
++    unsigned cr0, cr1, cr2, cr3;
++    {
++        unsigned lw[6];
++#pragma unroll
++        for (int k = 0; k < 6; k++) {
++            int j = lane + 32 * k;
++            if (j < 22 * 8) {
++                int y = clip3(-CUH264_PADY, p.h16 + CUH264_PADY - 1, Y0 + (j >> 3));
++                int xw = clip3(-CUH264_PADY / 4, (p.w16 + CUH264_PADY - 1) >> 2, wx + (j & 7));
++                lw[k] = ((const unsigned *)(p.ref_y + y * rp))[xw];
++            }
++        }
++        const unsigned *cp = (const unsigned *)(p.cur_y + (16 * my + row) * p.cur_pitch + 16 * mx);
++        cr0 = cp[0];
++        cr1 = cp[1];
++        cr2 = cp[2];
++        cr3 = cp[3];
++#pragma unroll
++        for (int k = 0; k < 6; k++) {
++            int j = lane + 32 * k;
++            if (j < 22 * 8)
++                win[wi][j >> 3][j & 7] = lw[k];
++        }
++    }
++
++    /* candidate of lane t < 16 */
++    int ccx = 0, ccy = 0, cok = 0;
++    if (lane < 16) {
++        int t = lane;
++        int fx = 2 * mvux(c1), fy = 2 * mvuy(c1);
++        int valid = 1;
++        if (t < 9) {
++            fx += t % 3 - 1;
++            fy += t / 3 - 1;
++        } else if (t == 9) {
++            fx = fy = 0;
++        } else if (t < 14) {
++            int n = -1;
++            if (t == 10 && mx > 0) n = mb - 1;
++            if (t == 11 && my > 0) n = mb - p.mbw;
++            if (t == 12 && mx < p.mbw - 1) n = mb + 1;
++            if (t == 13 && my < p.mbh - 1) n = mb + p.mbw;
++            if (n < 0) valid = 0;
++            else { fx = 2 * mvux(p.mv_l1[n]); fy = 2 * mvuy(p.mv_l1[n]); }
++        } else if (t == 14) {
++            int m = p.first_p ? 0 : p.mv_prev[mb];
++            fx = (mvux(m) + 2) >> 2;
++            fy = (mvuy(m) + 2) >> 2;
++        } else {
++            fx = (pmx + 2) >> 2;
++            fy = (pmy + 2) >> 2;
++        }
++        ccx = clip3(fxmin, fxmax, fx);
++        ccy = clip3(fymin, fymax, fy);
++        cok = valid;
++    }
++    syncwarp();
++
++    /* SAD of this lane's row of the candidate (fx, fy): from the window if inside */
++#define ME_L0_ROW_SAD(fx, fy) ({                                                        \
++        unsigned s_;                                                                    \
++        if ((fx) >= gx - 3 && (fx) <= gx + 3 && (fy) >= gy - 3 && (fy) <= gy + 3) {     \
++            int o_ = 16 * mx + (fx) - 4 * wx, wo_ = o_ >> 2;                            \
++            const unsigned *wr_ = win[wi][16 * my + (fy) - Y0 + row];                   \
++            unsigned sel_ = prmt_sel(o_);                                               \
++            s_ = vabsdiff4_add(cr0, prmt(wr_[wo_], wr_[wo_ + 1], sel_), 0);             \
++            s_ = vabsdiff4_add(cr1, prmt(wr_[wo_ + 1], wr_[wo_ + 2], sel_), s_);        \
++            s_ = vabsdiff4_add(cr2, prmt(wr_[wo_ + 2], wr_[wo_ + 3], sel_), s_);        \
++            s_ = vabsdiff4_add(cr3, prmt(wr_[wo_ + 3], wr_[wo_ + 4], sel_), s_);        \
++        } else {                                                                        \
++            s_ = sad_row16r(cr0, cr1, cr2, cr3, p.ref_y + (16 * my + (fy) + row) * rp + 16 * mx + (fx)); \
++        }                                                                               \
++        s_; })
++
++    /* initial candidates, two per pass; key = cost << 5 | index */
++    unsigned key = 0xffffffffu;
++#pragma unroll
++    for (int k = 0; k < 8; k++) {
++        int c = 2 * k + half;
++        int fx = (int)shfl_idx((unsigned)ccx, c), fy = (int)shfl_idx((unsigned)ccy, c);
++        int ok = (int)shfl_idx((unsigned)cok, c);
++        unsigned s2 = 0;
++        if (ok)
++            s2 = ME_L0_ROW_SAD(fx, fy);
++        s2 = reduce16(s2);
++        if (ok && row == 0) {
++            int cost = (int)s2 + p.lambda * (se_bits(4 * fx - pmx) + se_bits(4 * fy - pmy));
++            unsigned kk = ((unsigned)cost << 5) | (unsigned)c;
++            key = kk < key ? kk : key;
++        }
++    }
++    key = warp_min(key);
++    int bi = (int)(key & 15); /* the 3x3 grid candidates are always valid */
++    int bx = (int)shfl_idx((unsigned)ccx, bi), by = (int)shfl_idx((unsigned)ccy, bi);
++
++    for (int it = 0; it < 2; it++) {
++        /* index 16 + c so that the old winner (index < 16) wins ties */
++        unsigned k2 = 0xffffffffu;
++#pragma unroll
++        for (int k = 0; k < 5; k++) {
++            int c = 2 * k + half;
++            int fx = bx + c % 3 - 1, fy = by + c / 3 - 1;
++            int ok = c < 9 && c != 4 && fx >= fxmin && fx <= fxmax && fy >= fymin && fy <= fymax;
++            unsigned s2 = 0;
++            if (ok)
++                s2 = ME_L0_ROW_SAD(fx, fy);
++            s2 = reduce16(s2);
++            if (ok && row == 0) {
++                int cost = (int)s2 + p.lambda * (se_bits(4 * fx - pmx) + se_bits(4 * fy - pmy));
++                unsigned kk = ((unsigned)cost << 5) | (unsigned)(16 + c);
++                k2 = kk < k2 ? kk : k2;
++            }
++        }
++        k2 = warp_min(k2);
++        if (k2 >= key) /* not moved */
++            break;
++        int b2 = (int)(k2 & 31) - 16;
++        bx += b2 % 3 - 1;
++        by += b2 / 3 - 1;
++        key = k2 & ~31u;
++    }
++#undef ME_L0_ROW_SAD
++    if (lane == 0)
++        p.mv_fp[mb] = mvpack(4 * bx, 4 * by);
++}
++
++/* Quarter pel refinement around the full pel vector: a 3x3 half pel step,
++ * then a 3x3 quarter pel step around the winner, SATD (4x4 Hadamard) +
++ * lambda * mv bits. One warp per MB, MSUB_WARPS MBs per block; lane =
++ * (candidate parity, 4x4 block), five passes cover the 9 candidates. The
++ * window (all candidates lie within +-3 quarter pel of the start vector: 4
++ * planes F, b, h, j x 19 rows x 7 words) is in shared memory, the current
++ * block in registers. */
++#define MSUB_WARPS 4
++
++KERNEL __attribute__((launch_bounds(32 * MSUB_WARPS, 8))) void cuh264_me_sub(CUH264Params p)
++{
++    __shared__ unsigned win[MSUB_WARPS][4][19][7];
++    int lane = tid() & 31, wi = tid() >> 5;
++    int mb = bid() * MSUB_WARPS + wi;
++    if (mb >= p.mbw * p.mbh)
++        return; /* whole warp */
++    int mx = mb % p.mbw, my = mb / p.mbw;
++    const int rp = p.rec_pitch;
++    int m0 = p.mv_fp[mb];
++    int cmx = mvux(m0), cmy = mvuy(m0);
++    int ox = (cmx - 3) >> 2, oy = (cmy - 3) >> 2;
++    int X0 = 16 * mx + ox, Y0 = 16 * my + oy, ws = X0 >> 2, bo = X0 - 4 * ws;
++    int blk = lane & 15, bx = 4 * (blk & 3), by = 4 * (blk >> 2);
++    unsigned cr0, cr1, cr2, cr3;
++    {
++        /* all loads are independent: issue them together */
++        unsigned l0[5], l1[5], l2[5], l3[5];
++#pragma unroll
++        for (int k = 0; k < 5; k++) {
++            int j = lane + 32 * k, r = j / 7, w = j - 7 * r;
++            if (j < 133) {
++                int y = clip3(-CUH264_PADY, p.h16 + CUH264_PADY - 1, Y0 + r);
++                int xw = clip3(-CUH264_PADY / 4, (p.w16 + CUH264_PADY - 1) >> 2, ws + w);
++                int o = y * rp + 4 * xw;
++                l0[k] = *(const unsigned *)(p.ref_y + o);
++                l1[k] = *(const unsigned *)(p.ref_hh + o);
++                l2[k] = *(const unsigned *)(p.ref_hv + o);
++                l3[k] = *(const unsigned *)(p.ref_hc + o);
++            }
++        }
++        const unsigned *cp = (const unsigned *)(p.cur_y + (16 * my + by) * p.cur_pitch + 16 * mx + bx);
++        int cpw = p.cur_pitch >> 2;
++        cr0 = cp[0];
++        cr1 = cp[cpw];
++        cr2 = cp[2 * cpw];
++        cr3 = cp[3 * cpw];
++#pragma unroll
++        for (int k = 0; k < 5; k++) {
++            int j = lane + 32 * k, r = j / 7, w = j - 7 * r;
++            if (j < 133) {
++                win[wi][0][r][w] = l0[k];
++                win[wi][1][r][w] = l1[k];
++                win[wi][2][r][w] = l2[k];
++                win[wi][3][r][w] = l3[k];
++            }
++        }
++    }
++    int pmx, pmy;
++    approx_mvp(p, p.mv_fp, 1, mx, my, &pmx, &pmy);
++    int xmin, xmax, ymin, ymax;
++    mv_range(p, mx, my, &xmin, &xmax, &ymin, &ymax);
++    syncwarp();
++    /* the current block as 16 pixel values, used by all candidates */
++    int cpx[16];
++#pragma unroll
++    for (int i = 0; i < 16; i++)
++        cpx[i] = (int)(((i < 4 ? cr0 : i < 8 ? cr1 : i < 12 ? cr2 : cr3) >> (8 * (i & 3))) & 255);
++
++    int best_satd = 0;
++    for (int round = 0; round < 2; round++) {
++        int step = round == 0 ? 2 : 1;
++        unsigned kmin = 0xffffffffu;
++        if (round == 1) {
++            /* the centre of the second round is the winner of the first (its
++             * SATD is known); it competes with the lowest tie-break index */
++            int cost = best_satd + p.lambda * (se_bits(cmx - pmx) + se_bits(cmy - pmy));
++            kmin = (unsigned)cost << 4;
++        }
++#pragma unroll
++        for (int k = 0; k < 5; k++) {
++            /* round 0: candidates 0..8 in 5 passes; round 1: the 8 around the
++             * centre in 4 passes */
++            if (round == 1 && k == 4)
++                break;
++            int idx = 2 * k + (lane >> 4);
++            int c = round == 0 ? idx : idx + (idx >= 4);
++            int vx = cmx + (c % 3 - 1) * step, vy = cmy + (c / 3 - 1) * step;
++            int ok = c < 9 && vx >= xmin && vx <= xmax && vy >= ymin && vy <= ymax;
++            unsigned sd = 0;
++            if (ok) {
++                const signed char *q = qpel_pairs[(vy & 3) * 4 + (vx & 3)];
++                int col = bo + bx + (vx >> 2) - ox, row = by + (vy >> 2) - oy;
++                int ca = col + q[1], cb = col + q[4];
++                unsigned sa = prmt_sel(ca), sb = prmt_sel(cb);
++                int d[16];
++#pragma unroll
++                for (int i = 0; i < 4; i++) {
++                    const unsigned *ra = win[wi][q[0]][row + i + q[2]], *rb = win[wi][q[3]][row + i + q[5]];
++                    unsigned pv = prmt(ra[ca >> 2], ra[(ca >> 2) + 1], sa);
++                    /* round 0 starts at a full pel vector: only full / half pel
++                     * positions, whose two samples are the same (avg4(x, x) = x) */
++                    if (round)
++                        pv = avg4(pv, prmt(rb[cb >> 2], rb[(cb >> 2) + 1], sb));
++#pragma unroll
++                    for (int j = 0; j < 4; j++)
++                        d[i * 4 + j] = cpx[i * 4 + j] - (int)((pv >> (8 * j)) & 255);
++                }
++                sd = satd4x4(d);
++            }
++            sd = reduce16(sd);
++            /* centre (4) gets the lowest tie-break index */
++            if (ok && blk == 0) {
++                int cost = (int)sd + p.lambda * (se_bits(vx - pmx) + se_bits(vy - pmy));
++                unsigned key = ((unsigned)cost << 4) | (unsigned)(c == 4 ? 0 : c + 1);
++                kmin = key < kmin ? key : kmin;
++            }
++        }
++        kmin = warp_min(kmin);
++        int bk = (int)(kmin & 15);
++        int bi = imin(bk == 0 ? 4 : bk - 1, 8); /* the centre is always in range */
++        cmx += (bi % 3 - 1) * step;
++        cmy += (bi / 3 - 1) * step;
++        /* SATD of the winner = its cost - lambda * mv bits */
++        best_satd = (int)(kmin >> 4) - p.lambda * (se_bits(cmx - pmx) + se_bits(cmy - pmy));
++    }
++    if (lane == 0) {
++        CUH264MBInfo *m = p.mb + mb;
++        m->mv[0] = cmx;
++        m->mv[1] = cmy;
++        m->type = CUH264_MB_P16; /* every MB of a P picture is inter coded */
++        p.me_cost[mb] = best_satd;
++        atomic_add_u32(p.stats + CUH264_STAT_COST, best_satd + 2 * p.lambda);
++    }
++}
++
++/* Motion vector prediction (8.4.1.3) and P_Skip vector (8.4.1.1) from the
++ * current motion field. One thread per MB. In P pictures every MB is
++ * inter coded with refIdx 0, intra MBs would get refIdx -1. */
++KERNEL void cuh264_mvpred(CUH264Params p)
++{
++    int mb = bid() * bdim() + tid();
++    if (mb >= p.mbn)
++        return;
++    int mx = mb % p.mbw, my = mb / p.mbw;
++    CUH264MBInfo *m = p.mb + mb;
++
++    int availA = mx > 0, availB = my > 0;
++    int availC = my > 0 && mx < p.mbw - 1, availD = mx > 0 && my > 0;
++    int nA = mb - 1, nB = mb - p.mbw, nC = mb - p.mbw + 1, nD = mb - p.mbw - 1;
++    int ax = 0, ay = 0, ra = -1, bx = 0, by = 0, rb = -1, cx = 0, cy = 0, rc = -1;
++    if (availA && p.mb[nA].type != CUH264_MB_I16) { ax = p.mb[nA].mv[0]; ay = p.mb[nA].mv[1]; ra = 0; }
++    if (availB && p.mb[nB].type != CUH264_MB_I16) { bx = p.mb[nB].mv[0]; by = p.mb[nB].mv[1]; rb = 0; }
++    if (!availC) {
++        availC = availD;
++        nC = nD;
++    }
++    if (availC && p.mb[nC].type != CUH264_MB_I16) { cx = p.mb[nC].mv[0]; cy = p.mb[nC].mv[1]; rc = 0; }
++    if (!availB && !availC && availA) {
++        bx = cx = ax;
++        by = cy = ay;
++        rb = rc = ra;
++    }
++    int px, py;
++    int n = (ra == 0) + (rb == 0) + (rc == 0);
++    int opx = m->mvp[0], opy = m->mvp[1], osx = m->pskip[0], osy = m->pskip[1];
++    if (n == 1) {
++        if (ra == 0)      { px = ax; py = ay; }
++        else if (rb == 0) { px = bx; py = by; }
++        else              { px = cx; py = cy; }
++    } else {
++        px = median3(ax, bx, cx);
++        py = median3(ay, by, cy);
++    }
++    m->mvp[0] = px;
++    m->mvp[1] = py;
++
++    /* P_Skip: uses the original neighbours A and B */
++    int sx = px, sy = py;
++    if (!availA || !availB)
++        sx = sy = 0;
++    else {
++        const CUH264MBInfo *A = p.mb + nA, *B = p.mb + nB;
++        if ((A->type != CUH264_MB_I16 && A->mv[0] == 0 && A->mv[1] == 0) ||
++            (B->type != CUH264_MB_I16 && B->mv[0] == 0 && B->mv[1] == 0))
++            sx = sy = 0;
++    }
++    m->pskip[0] = sx;
++    m->pskip[1] = sy;
++    m->mvd[0] = m->mv[0] - px;
++    m->mvd[1] = m->mv[1] - py;
++    /* skipbias only has to look at MBs whose skip vector or predictor
++     * changed: for the others it would decide exactly as last time */
++    m->dirty = p.mvp_pass == 0 || px != opx || py != opy || sx != osx || sy != osy;
++}
++
++/* Bias the motion field towards P_Skip: if the skip vector is (almost) as
++ * good as the searched one, take it. MBs whose skip vector and predictor did
++ * not change since the last pass are left out: same inputs, same decision
++ * (and a MB that took its skip vector then has mv == pskip). 16 threads (one per 4x4 block) per MB,
++ * 8 MBs per block of 128 threads. */
++KERNEL void cuh264_skipbias(CUH264Params p)
++{
++    __shared__ int satd[8];
++    int t = tid(), sub = t >> 4, blk = t & 15;
++    int mb = bid() * 8 + sub;
++    int active = mb < p.mbn;
++    int mx = 0, my = 0, vx = 0, vy = 0;
++    CUH264MBInfo *m = p.mb + (active ? mb : 0);
++    if (active) {
++        mx = mb % p.mbw;
++        my = mb / p.mbw;
++        vx = m->pskip[0];
++        vy = m->pskip[1];
++        if (!m->dirty || (vx == m->mv[0] && vy == m->mv[1]) || !mv_in_range(p, mx, my, vx, vy))
++            active = 0;
++    }
++    unsigned sd = 0;
++    if (active) {
++        int bx = 4 * (blk & 3), by = 4 * (blk >> 2);
++        int X = 16 * mx + bx + (vx >> 2), Y = 16 * my + by + (vy >> 2);
++        QPel q = qpel_setup_ref(p, vx & 3, vy & 3);
++        int o = Y * p.rec_pitch + X;
++        const unsigned char *cp = p.cur_y + (16 * my + by) * p.cur_pitch + 16 * mx + bx;
++        int d[16];
++#pragma unroll
++        for (int i = 0; i < 4; i++) {
++            unsigned pv = avg4(ld4u(q.a + o + i * p.rec_pitch), ld4u(q.b + o + i * p.rec_pitch));
++            unsigned cv = *(const unsigned *)(cp + i * p.cur_pitch);
++#pragma unroll
++            for (int j = 0; j < 4; j++)
++                d[i * 4 + j] = (int)((cv >> (8 * j)) & 255) - (int)((pv >> (8 * j)) & 255);
++        }
++        sd = satd4x4(d);
++    }
++    /* the 16 blocks of a MB are the 16 lanes of a half warp */
++    sd = reduce16(sd);
++    if (blk == 0)
++        satd[sub] = (int)sd;
++    __syncthreads();
++    if (active && blk == 0) {
++        int cost_mv = p.me_cost[mb] + p.lambda * (se_bits(m->mvd[0]) + se_bits(m->mvd[1]) + 1);
++        if (satd[sub] <= cost_mv) {
++            m->mv[0] = vx;
++            m->mv[1] = vy;
++            p.me_cost[mb] = satd[sub];
++        }
++    }
++}
++
++/* ------------------------------------------------------------------------ */
++/* inter macroblock coding (P_L0_16x16 / P_Skip)                            */
++/* ------------------------------------------------------------------------ */
++
++DEV short *mb_coef(const CUH264Params &p, int mb, int slot)
++{
++    return p.coef + (mb * CUH264_SLOTS + slot) * 16;
++}
++
++/* chroma DC 2x2 transform (also its own inverse up to scaling) */
++DEV void hadamard2x2(const int *w, int *c)
++{
++    c[0] = w[0] + w[1] + w[2] + w[3];
++    c[1] = w[0] - w[1] + w[2] - w[3];
++    c[2] = w[0] + w[1] - w[2] - w[3];
++    c[3] = w[0] - w[1] - w[2] + w[3];
++}
++
++/* quantise the chroma DC of one plane, write levels and dequantised values */
++DEV void chroma_dc(const int *w, int qpc, int intra, int *lev, int *dq)
++{
++    int c[4], f[4];
++    hadamard2x2(w, c);
++    int qbits = 15 + qpc / 6;
++    int fq = (1 << qbits) / (intra ? 3 : 6);
++    for (int k = 0; k < 4; k++)
++        lev[k] = quant1(c[k], quant_mf[qpc % 6][0], qbits + 1, 2 * fq);
++    hadamard2x2(lev, f);
++    for (int k = 0; k < 4; k++)
++        dq[k] = ((f[k] * 16 * dequant_v[qpc % 6][0]) << (qpc / 6)) >> 5;
++}
++
++DEV void fdct1d(int *a, int *b, int *c, int *d)
++{
++    int s03 = *a + *d, d03 = *a - *d, s12 = *b + *c, d12 = *b - *c;
++    *a = s03 + s12; *b = 2 * d03 + d12; *c = s03 - s12; *d = d03 - 2 * d12;
++}
++
++DEV void idct1d(int *a, int *b, int *c, int *d)
++{
++    int e0 = *a + *c, e1 = *a - *c, e2 = (*b >> 1) - *d, e3 = *b + (*d >> 1);
++    *a = e0 + e3; *b = e1 + e2; *c = e1 - e2; *d = e0 - e3;
++}
++
++/* bilinear chroma prediction (8.4.2.2.2) of 4 pixels: rows r0 (y) and r1
++ * (y + 1), each as the words at x and x + 1. Two pixels per 32 bit word:
++ * all terms are non-negative and the sum stays below 2^14, so the 16 bit
++ * lanes never interact. */
++DEV unsigned chroma_mc4(unsigned a0, unsigned a1, unsigned b0, unsigned b1, int wA, int wB, int wC, int wD)
++{
++    const unsigned m = 0x00ff00ffu;
++    unsigned ev = wA * (a0 & m) + wB * (a1 & m) + wC * (b0 & m) + wD * (b1 & m) + 0x00200020u;
++    unsigned od = wA * ((a0 >> 8) & m) + wB * ((a1 >> 8) & m) + wC * ((b0 >> 8) & m) + wD * ((b1 >> 8) & m) + 0x00200020u;
++    return ((ev >> 6) & m) | (((od >> 6) & m) << 8);
++}
++
++/* P_L0_16x16 / P_Skip coding, one warp per MB, IMB_WARPS MBs per block (no
++ * block wide barriers). Lane 0..15: luma 4x4 block (raster index), lanes
++ * 16..23: chroma 4x4 block (Cb 0..3, Cr 4..7), lanes 24..31 only join the
++ * shuffles. Prediction, residual, transform, quantisation, decimation score
++ * and reconstruction of a block stay in the registers of its lane; the MB
++ * wide decisions (decimation, chroma DC, cbp) use warp shuffles and votes.
++ * Arithmetic and decisions as in the reference: transform rows before
++ * columns, x264 decimation rules, inter rounding f = 1/6. */
++#define IMB_WARPS 4
++KERNEL __attribute__((launch_bounds(32 * IMB_WARPS, 8))) void cuh264_inter_mb(CUH264Params p)
++{
++    int lane = tid() & 31;
++    int mb = bid() * IMB_WARPS + (tid() >> 5);
++    if (mb >= p.mbw * p.mbh)
++        return; /* whole warp */
++    int mx = mb % p.mbw, my = mb / p.mbw;
++    CUH264MBInfo *m = p.mb + mb;
++    int vx = m->mv[0], vy = m->mv[1];
++    int qp = p.aq ? p.qp_mb[mb] : p.qp;
++    int qpc = chroma_qp(qp);
++    int luma = lane < 16, chroma = lane >= 16 && lane < 24;
++    int c8 = lane - 16, pl = (lane >> 2) & 1; /* chroma lanes */
++    int bx = luma ? 4 * (lane & 3) : 4 * (c8 & 1), by = luma ? 4 * (lane >> 2) : 4 * ((c8 >> 1) & 1);
++
++    /* prediction (4 words) and residual */
++    unsigned pr[4];
++    int d[16];
++    if (luma) {
++        QPel q = qpel_setup_ref(p, vx & 3, vy & 3);
++        int X = 16 * mx + bx, Y = 16 * my + by;
++        const int rp = p.rec_pitch;
++        int o = (Y + (vy >> 2)) * rp + X + (vx >> 2);
++#pragma unroll
++        for (int i = 0; i < 4; i++) {
++            pr[i] = avg4(ld4u(q.a + o + i * rp), ld4u(q.b + o + i * rp));
++            unsigned cv = *(const unsigned *)(p.cur_y + (Y + i) * p.cur_pitch + X);
++#pragma unroll
++            for (int j = 0; j < 4; j++)
++                d[4 * i + j] = (int)((cv >> (8 * j)) & 255) - (int)((pr[i] >> (8 * j)) & 255);
++        }
++    } else {
++        /* lanes 24..31 compute a copy of a chroma block, never stored */
++        const unsigned char *ref = pl ? p.ref_v : p.ref_u;
++        const unsigned char *cur = pl ? p.cur_v : p.cur_u;
++        int fx = vx & 7, fy = vy & 7;
++        int wA = (8 - fx) * (8 - fy), wB = fx * (8 - fy), wC = (8 - fx) * fy, wD = fx * fy;
++        int X = 8 * mx + bx, Y = 8 * my + by;
++        const int rcp = p.recc_pitch;
++        const unsigned char *r = ref + (Y + (vy >> 3)) * rcp + X + (vx >> 3);
++        unsigned a0 = ld4u(r), a1 = ld4u(r + 1);
++#pragma unroll
++        for (int i = 0; i < 4; i++) {
++            unsigned b0 = ld4u(r + (i + 1) * rcp), b1 = ld4u(r + (i + 1) * rcp + 1);
++            pr[i] = chroma_mc4(a0, a1, b0, b1, wA, wB, wC, wD);
++            unsigned cv = *(const unsigned *)(cur + (Y + i) * p.curc_pitch + X);
++#pragma unroll
++            for (int j = 0; j < 4; j++)
++                d[4 * i + j] = (int)((cv >> (8 * j)) & 255) - (int)((pr[i] >> (8 * j)) & 255);
++            a0 = b0;
++            a1 = b1;
++        }
++    }
++
++    /* forward transform: rows, then columns */
++#pragma unroll
++    for (int i = 0; i < 4; i++)
++        fdct1d(&d[4 * i], &d[4 * i + 1], &d[4 * i + 2], &d[4 * i + 3]);
++#pragma unroll
++    for (int j = 0; j < 4; j++)
++        fdct1d(&d[j], &d[4 + j], &d[8 + j], &d[12 + j]);
++
++    /* chroma DC: the 4 DC coefficients of a plane are in lanes 16 + 4 pl + k */
++    int cdc[4], cdl[4], cdq[4];
++#pragma unroll
++    for (int k = 0; k < 4; k++)
++        cdc[k] = (int)shfl_idx((unsigned)d[0], (lane & ~3) | k);
++    chroma_dc(cdc, qpc, 0, cdl, cdq);
++
++    /* quantisation; nz: mask of non-zero levels in scan order */
++    int q = luma ? qp : qpc;
++    int qbits = 15 + q / 6, fq = (1 << qbits) / 6;
++    int mf0 = quant_mf[q % 6][0], mf1 = quant_mf[q % 6][1], mf2 = quant_mf[q % 6][2];
++    int lev[16];
++#pragma unroll
++    for (int k = 0; k < 16; k++)
++        lev[k] = quant1(d[k], sel3(cls_of(k), mf0, mf1, mf2), qbits, fq);
++    if (!luma)
++        lev[0] = 0; /* chroma DC is coded separately */
++    unsigned nz = 0;
++    int big = 0;
++#pragma unroll
++    for (int s = 0; s < 16; s++) {
++        int l = lev[zz_of(s)];
++        nz |= (l != 0 ? 1u : 0u) << s;
++        big |= l > 1 || l < -1;
++    }
++    if (!luma && !chroma)
++        nz = 0;
++    int score = nz ? (big ? 9 : dec_score_mask(nz, luma ? 0 : 1)) : 0;
++
++    /* decimation. Luma: 8x8 quadrant = blocks b, b^1, b^4, b^5; whole MB
++     * if the total score < 6, else quadrants with a score < 4. Chroma:
++     * plane (4 lanes) with a score < 7 loses its AC levels. */
++    int s2 = score + (int)shfl_xor((unsigned)score, 1);
++    int s8 = s2 + (int)shfl_xor((unsigned)s2, 4);
++    int sc = s2 + (int)shfl_xor((unsigned)s2, 2);
++    int tot = s8 + (int)shfl_xor((unsigned)s8, 2);
++    tot += (int)shfl_xor((unsigned)tot, 8);
++    int zero = luma ? (tot < 6 || s8 < 4) : sc < 7;
++    if (zero) {
++        nz = 0;
++#pragma unroll
++        for (int k = 0; k < 16; k++)
++            lev[k] = 0;
++    }
++
++    /* cbp */
++    unsigned lnz = ballot(luma && nz != 0);
++    unsigned cnz = ballot(chroma && nz != 0);
++    unsigned dcnz = ballot(chroma && (cdl[0] | cdl[1] | cdl[2] | cdl[3]) != 0);
++    int cbp = ((lnz & 0x0033u) ? 1 : 0) | ((lnz & 0x00ccu) ? 2 : 0) | ((lnz & 0x3300u) ? 4 : 0) |
++              ((lnz & 0xcc00u) ? 8 : 0) | ((cnz ? 2 : (dcnz ? 1 : 0)) << 4);
++
++    /* coefficient output (scan order) of the blocks that will be coded */
++    int quad = ((lane >> 3) << 1) | ((lane & 3) >> 1);
++    if ((luma && ((cbp >> quad) & 1)) || (chroma && (cbp >> 4) == 2)) {
++        unsigned *co = (unsigned *)mb_coef(p, mb, luma ? 1 + blkidx_of(lane) : 19 + c8);
++#pragma unroll
++        for (int s = 0; s < 8; s++)
++            co[s] = ((unsigned)lev[zz_of(2 * s)] & 0xffffu) | ((unsigned)lev[zz_of(2 * s + 1)] << 16);
++    }
++    if (luma)
++        m->nnz[blkidx_of(lane)] = __builtin_popcount(nz);
++    else if (chroma) {
++        m->nnz[16 + c8] = __builtin_popcount(nz);
++        if ((c8 & 3) == 0) {
++            short *co = mb_coef(p, mb, 17 + pl);
++            int n = 0;
++#pragma unroll
++            for (int k = 0; k < 4; k++) {
++                co[k] = cdl[k];
++                n += cdl[k] != 0;
++            }
++            m->nnz_dc[1 + pl] = n;
++        }
++    }
++    if (lane == 0) {
++        int skip = cbp == 0 && vx == m->pskip[0] && vy == m->pskip[1];
++        m->type = skip ? CUH264_MB_PSKIP : CUH264_MB_P16;
++        m->cbp = cbp;
++        m->qp = qp;
++        m->qpd = 0;
++        m->nnz_dc[0] = 0;
++        m->i16mode = 0;
++        m->cmode = 0;
++    }
++
++    /* dequantisation, inverse transform (rows, then columns), reconstruction */
++    if (!luma && !chroma)
++        return;
++    int dcq = cdq[c8 & 3];
++    if (nz == 0 && (luma || dcq == 0)) {
++        /* no residual: reconstruction = prediction */
++#pragma unroll
++        for (int k = 0; k < 16; k++)
++            d[k] = 0;
++    } else {
++#pragma unroll
++        for (int k = 0; k < 16; k++)
++            d[k] = dequant1(lev[k], q, cls_of(k));
++        if (!luma)
++            d[0] = dcq;
++#pragma unroll
++        for (int i = 0; i < 4; i++)
++            idct1d(&d[4 * i], &d[4 * i + 1], &d[4 * i + 2], &d[4 * i + 3]);
++#pragma unroll
++        for (int j = 0; j < 4; j++)
++            idct1d(&d[j], &d[4 + j], &d[8 + j], &d[12 + j]);
++    }
++    unsigned char *dst = luma ? p.rec_y + (16 * my + by) * p.rec_pitch + 16 * mx + bx
++                              : (pl ? p.rec_v : p.rec_u) + (8 * my + by) * p.recc_pitch + 8 * mx + bx;
++    int dp = luma ? p.rec_pitch : p.recc_pitch;
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++        unsigned w = 0;
++#pragma unroll
++        for (int j = 0; j < 4; j++)
++            w |= (unsigned)clip1((int)((pr[i] >> (8 * j)) & 255) + ((d[4 * i + j] + 32) >> 6)) << (8 * j);
++        *(unsigned *)(dst + i * dp) = w;
++    }
++}
++
++/* ------------------------------------------------------------------------ */
++/* intra 16x16 macroblock coding (I pictures), wavefront over diagonals     */
++/* ------------------------------------------------------------------------ */
++
++/* Wavefront with one persistent block per macroblock row. Rows are handed
++ * out by an atomic ticket in launch order, so a block only ever waits for a
++ * row owned by a block that is already running: no deadlock even if not all
++ * rows fit on the GPU at once (GT 1030: 3 SMs). Progress is published with
++ * a fence + volatile store, neighbour pixels are read with volatile loads. */
++DEV int wf_take_row(const CUH264Params &p)
++{
++    __shared__ int row_s;
++    __syncthreads(); /* the previous ticket has been read by everybody */
++    if (tid() == 0)
++        row_s = __atomic_fetch_add(p.wf_sync, 1, __ATOMIC_RELAXED);
++    __syncthreads();
++    return row_s;
++}
++
++/* 4x4 Hadamard (as hadamard4x4) of the values of lanes 0..15 (raster
++ * position = lane), result for position lane. Butterflies over the lane bits
++ * c (column) and r (row); output k of a dimension ends up at position
++ * {0, 2, 3, 1}[k], a final shuffle puts it back. Lanes 16..31 compute
++ * garbage among themselves. */
++DEV int hadamard_lanes(int v, int lane)
++{
++    int o;
++    o = (int)shfl_xor((unsigned)v, 1); v = (lane & 1) ? o - v : v + o;
++    o = (int)shfl_xor((unsigned)v, 2); v = (lane & 2) ? o - v : v + o;
++    o = (int)shfl_xor((unsigned)v, 4); v = (lane & 4) ? o - v : v + o;
++    o = (int)shfl_xor((unsigned)v, 8); v = (lane & 8) ? o - v : v + o;
++    const int pos = 0x1320;
++    int r = (lane >> 2) & 3, c = lane & 3;
++    return (int)shfl_idx((unsigned)v, (lane & 16) | (4 * ((pos >> (4 * r)) & 15) + ((pos >> (4 * c)) & 15)));
++}
++
++/* prediction word (4 pixels) for one row of a 4x4 block, x0/y: position of
++ * the first pixel in the MB; plane: clip1((a + b (x - xc) + c (y - yc) + 16) >> 5) */
++DEV unsigned plane_word(int pa, int pb, int pc, int x0, int y, int xc, int yc)
++{
++    unsigned w = 0;
++#pragma unroll
++    for (int j = 0; j < 4; j++)
++        w |= (unsigned)clip1((pa + pb * (x0 + j - xc) + pc * (y - yc) + 16) >> 5) << (8 * j);
++    return w;
++}
++
++DEV int satd_rows(const unsigned *sw, const unsigned *pw)
++{
++    int d[16];
++#pragma unroll
++    for (int i = 0; i < 4; i++)
++#pragma unroll
++        for (int j = 0; j < 4; j++)
++            d[4 * i + j] = (int)((sw[i] >> (8 * j)) & 255) - (int)((pw[i] >> (8 * j)) & 255);
++    return satd4x4(d);
++}
++
++/* Intra 16x16 coding of an I picture: wavefront, one warp per MB row (all
++ * rows resident), MBs left to right. A MB needs its left neighbour (same
++ * warp, kept in shared memory) and the row above up to x (unfiltered
++ * reconstruction, top-left included; no top-right for Intra16x16).
++ * Lane 0..15: luma 4x4 block (raster), 16..23: chroma block (Cb 0..3,
++ * Cr 4..7), 24..31 only join the shuffles. Mode decision: SATD of all
++ * allowed modes + 2 lambda for non-DC modes (first minimum in mode order);
++ * the luma DC Hadamard runs as warp butterflies. Arithmetic as in H.264 /
++ * as before. */
++KERNEL void cuh264_intra_rows(CUH264Params p)
++{
++    __shared__ __align__(4) unsigned char lft[16];       /* left column (luma) */
++    __shared__ __align__(4) unsigned char lftc[2][8];    /* left column (chroma) */
++    __shared__ __align__(4) unsigned char top_s[20];     /* row above: columns 16x-4 .. 16x+15 */
++    __shared__ __align__(4) unsigned char topc_s[2][12]; /* row above: columns 8x-4 .. 8x+7 */
++    int lane = tid() & 31;
++    int my = wf_take_row(p);
++    if (my >= p.mbh)
++        return;
++    volatile int *prog = p.wf_sync + 1;
++    const int rp = p.rec_pitch, rcp = p.recc_pitch;
++    int luma = lane < 16, chroma = lane >= 16 && lane < 24;
++    int c8 = lane - 16, pl = (lane >> 2) & 1, b4 = c8 & 3;
++    int bx = luma ? (lane & 3) : (b4 & 1), by = luma ? (lane >> 2) : (b4 >> 1); /* in 4x4 units */
++    int availT = my > 0;
++    const int lam2 = 2 * p.lambda;
++
++    for (int mx = 0; mx < p.mbw; mx++) {
++        int mb = my * p.mbw + mx;
++        CUH264MBInfo *m = p.mb + mb;
++        int qp = p.aq ? p.qp_mb[mb] : p.qp;
++        int qpc = chroma_qp(qp);
++        int availL = mx > 0;
++        unsigned sw[4];
++        {
++            const unsigned char *s = luma ? p.cur_y + (16 * my + 4 * by) * p.cur_pitch + 16 * mx + 4 * bx
++                                          : (pl ? p.cur_v : p.cur_u) + (8 * my + 4 * by) * p.curc_pitch + 8 * mx + 4 * bx;
++            int sp = luma ? p.cur_pitch : p.curc_pitch;
++#pragma unroll
++            for (int i = 0; i < 4; i++)
++                sw[i] = *(const unsigned *)(s + i * sp);
++        }
++        /* the row above: final once MB (x, y-1) is done */
++        if (availT) {
++            if (lane == 0)
++                while (prog[my - 1] < mx + 1)
++                    ;
++            syncwarp();
++            if (lane < 5) {
++                volatile const unsigned *src = (volatile const unsigned *)(p.rec_y + (16 * my - 1) * rp + 16 * mx - 4);
++                ((unsigned *)top_s)[lane] = src[lane];
++            } else if (lane < 11) {
++                int q = (lane - 5) / 3, w = (lane - 5) % 3;
++                volatile const unsigned *src = (volatile const unsigned *)((q ? p.rec_v : p.rec_u) + (8 * my - 1) * rcp + 8 * mx - 4);
++                ((unsigned *)topc_s[q])[w] = src[w];
++            }
++        }
++        syncwarp();
++
++        /* neighbour words, 0 where not available */
++        const unsigned *tw = (const unsigned *)top_s, *lw = (const unsigned *)lft;
++        unsigned t1 = availT ? tw[1] : 0, t2 = availT ? tw[2] : 0, t3 = availT ? tw[3] : 0, t4 = availT ? tw[4] : 0;
++        unsigned l0 = availL ? lw[0] : 0, l1 = availL ? lw[1] : 0, l2 = availL ? lw[2] : 0, l3 = availL ? lw[3] : 0;
++        int both = availL && availT;
++        int tl = both ? top_s[3] : 0;
++
++        /* luma prediction parameters (all lanes) */
++        int st = (int)vabsdiff4_add(t1, 0, vabsdiff4_add(t2, 0, vabsdiff4_add(t3, 0, vabsdiff4_add(t4, 0, 0))));
++        int sl = (int)vabsdiff4_add(l0, 0, vabsdiff4_add(l1, 0, vabsdiff4_add(l2, 0, vabsdiff4_add(l3, 0, 0))));
++        int dcpred = both ? (st + sl + 16) >> 5 : availL ? (sl + 8) >> 4 : availT ? (st + 8) >> 4 : 128;
++        int pa = 0, pb = 0, pc = 0;
++        if (both) {
++            int H = 0, V = 0;
++#pragma unroll
++            for (int i = 0; i < 8; i++) {
++                H += (i + 1) * (top_s[12 + i] - (6 - i >= 0 ? top_s[10 - i] : tl));
++                V += (i + 1) * (lft[8 + i] - (6 - i >= 0 ? lft[6 - i] : tl));
++            }
++            pa = 16 * (lft[15] + top_s[19]);
++            pb = (5 * H + 32) >> 6;
++            pc = (5 * V + 32) >> 6;
++        }
++        /* chroma prediction parameters of plane pl (all lanes) */
++        const unsigned *tcw = (const unsigned *)topc_s[pl], *lcw = (const unsigned *)lftc[pl];
++        unsigned ct1 = availT ? tcw[1] : 0, ct2 = availT ? tcw[2] : 0;
++        unsigned cl0 = availL ? lcw[0] : 0, cl1 = availL ? lcw[1] : 0;
++        int tlc = both ? topc_s[pl][3] : 0;
++        int cdcp;
++        {
++            int cst = (int)vabsdiff4_add((b4 & 1) ? ct2 : ct1, 0, 0);
++            int csl = (int)vabsdiff4_add((b4 >> 1) ? cl1 : cl0, 0, 0);
++            if (b4 == 0 || b4 == 3)
++                cdcp = both ? (cst + csl + 4) >> 3 : availL ? (csl + 2) >> 2 : availT ? (cst + 2) >> 2 : 128;
++            else if (b4 == 1)
++                cdcp = availT ? (cst + 2) >> 2 : availL ? (csl + 2) >> 2 : 128;
++            else
++                cdcp = availL ? (csl + 2) >> 2 : availT ? (cst + 2) >> 2 : 128;
++        }
++        int cpa = 0, cpb = 0, cpc = 0;
++        if (both) {
++            int H = 0, V = 0;
++#pragma unroll
++            for (int i = 0; i < 4; i++) {
++                H += (i + 1) * (topc_s[pl][8 + i] - (2 - i >= 0 ? topc_s[pl][6 - i] : tlc));
++                V += (i + 1) * (lftc[pl][4 + i] - (2 - i >= 0 ? lftc[pl][2 - i] : tlc));
++            }
++            cpa = 16 * (lftc[pl][7] + topc_s[pl][11]);
++            cpb = (34 * H + 32) >> 6;
++            cpc = (34 * V + 32) >> 6;
++        }
++
++        /* prediction word of row i under mode md (luma: 0 V, 1 H, 2 DC,
++         * 3 plane; chroma: 0 DC, 1 H, 2 V, 3 plane) */
++        unsigned ltop = bx == 0 ? t1 : bx == 1 ? t2 : bx == 2 ? t3 : t4;
++        unsigned lleft = by == 0 ? l0 : by == 1 ? l1 : by == 2 ? l2 : l3;
++        unsigned ctop = bx ? ct2 : ct1, cleft = by ? cl1 : cl0;
++#define IPRED(md, i) (luma                                                                              \
++        ? ((md) == 0 ? ltop : (md) == 1 ? ((lleft >> (8 * (i))) & 255) * 0x01010101u                    \
++           : (md) == 2 ? (unsigned)dcpred * 0x01010101u : plane_word(pa, pb, pc, 4 * bx, 4 * by + (i), 7, 7)) \
++        : ((md) == 0 ? (unsigned)cdcp * 0x01010101u : (md) == 1 ? ((cleft >> (8 * (i))) & 255) * 0x01010101u \
++           : (md) == 2 ? ctop : plane_word(cpa, cpb, cpc, 4 * bx, 4 * by + (i), 3, 3)))
++
++        /* SATD of the 4 modes, summed over the luma lanes / chroma lanes */
++        int cost[4];
++#pragma unroll
++        for (int md = 0; md < 4; md++) {
++            unsigned pw[4];
++#pragma unroll
++            for (int i = 0; i < 4; i++)
++                pw[i] = IPRED(md, i);
++            unsigned sd = (luma || chroma) ? (unsigned)satd_rows(sw, pw) : 0u;
++            cost[md] = (int)reduce16(sd);
++        }
++        /* mode decision: same in every lane */
++        int bm = 2, cm = 0;
++        {
++            int okm[4] = { availT, availL, 1, both };
++            int bc = INF_COST;
++#pragma unroll
++            for (int md = 0; md < 4; md++) {
++                int c = (int)shfl_idx((unsigned)cost[md], 0) + (md == 2 ? 0 : lam2);
++                if (okm[md] && c < bc) {
++                    bc = c;
++                    bm = md;
++                }
++            }
++            int okc[4] = { 1, availL, availT, both };
++            bc = INF_COST;
++#pragma unroll
++            for (int md = 0; md < 4; md++) {
++                int c = (int)shfl_idx((unsigned)cost[md], 16) + (md == 0 ? 0 : lam2);
++                if (okc[md] && c < bc) {
++                    bc = c;
++                    cm = md;
++                }
++            }
++        }
++        int mymd = luma ? bm : cm;
++
++        /* residual of the chosen mode, transform */
++        unsigned pw[4];
++        int d[16];
++#pragma unroll
++        for (int i = 0; i < 4; i++) {
++            pw[i] = mymd == 0 ? IPRED(0, i) : mymd == 1 ? IPRED(1, i) : mymd == 2 ? IPRED(2, i) : IPRED(3, i);
++#pragma unroll
++            for (int j = 0; j < 4; j++)
++                d[4 * i + j] = (int)((sw[i] >> (8 * j)) & 255) - (int)((pw[i] >> (8 * j)) & 255);
++        }
++#undef IPRED
++        fdct4x4(d);
++
++        /* AC quantisation (intra rounding f = 1/3) */
++        int q = luma ? qp : qpc;
++        int qbits = 15 + q / 6, fq = (1 << qbits) / 3;
++        int mf0 = quant_mf[q % 6][0], mf1 = quant_mf[q % 6][1], mf2 = quant_mf[q % 6][2];
++        int lev[16];
++        lev[0] = 0;
++        int nz = 0;
++#pragma unroll
++        for (int k = 1; k < 16; k++) {
++            lev[k] = quant1(d[k], sel3(cls_of(k), mf0, mf1, mf2), qbits, fq);
++            nz += lev[k] != 0;
++        }
++        if (!luma && !chroma)
++            nz = 0;
++
++        /* luma DC: Hadamard over the 16 luma lanes, quantisation, scaling */
++        int ldc = hadamard_lanes(d[0], lane);
++        {
++            int v = ldc >= 0 ? (ldc + 1) >> 1 : -((-ldc + 1) >> 1);
++            int qbl = 15 + qp / 6, fql = (1 << qbl) / 3;
++            ldc = quant1(v, quant_mf[qp % 6][0], qbl + 1, 2 * fql); /* level of position lane */
++        }
++        unsigned ldcnz = ballot(luma && ldc != 0) & 0xffffu;
++        int ldq = hadamard_lanes(ldc, lane);
++        {
++            int ls = 16 * dequant_v[qp % 6][0], q6 = qp / 6;
++            ldq = q6 >= 6 ? (ldq * ls) << (q6 - 6) : (ldq * ls + (1 << (5 - q6))) >> (6 - q6);
++        }
++        /* luma DC levels in scan order */
++        int ldcs = (int)shfl_idx((unsigned)ldc, zz_of(lane & 15));
++        /* chroma DC of plane pl: DC coefficients of lanes 16 + 4 pl + k */
++        int cdc[4], cdl[4], cdq[4];
++#pragma unroll
++        for (int k = 0; k < 4; k++)
++            cdc[k] = (int)shfl_idx((unsigned)d[0], (lane & ~3) | k);
++        chroma_dc(cdc, qpc, 1, cdl, cdq);
++
++        unsigned lnz = ballot(luma && nz != 0), cnz = ballot(chroma && nz != 0);
++        unsigned dcnz = ballot(chroma && (cdl[0] | cdl[1] | cdl[2] | cdl[3]) != 0);
++        int cbpc = cnz ? 2 : (dcnz ? 1 : 0);
++
++        /* reconstruction */
++        unsigned rw[4] = { 0, 0, 0, 0 };
++        if (luma || chroma) {
++            int r[16];
++            r[0] = luma ? ldq : cdq[b4];
++#pragma unroll
++            for (int k = 1; k < 16; k++)
++                r[k] = dequant1(lev[k], q, cls_of(k));
++            idct4x4(r);
++            unsigned char *dst = luma ? p.rec_y + (16 * my + 4 * by) * rp + 16 * mx + 4 * bx
++                                      : (pl ? p.rec_v : p.rec_u) + (8 * my + 4 * by) * rcp + 8 * mx + 4 * bx;
++            int dp = luma ? rp : rcp;
++#pragma unroll
++            for (int i = 0; i < 4; i++) {
++                unsigned w = 0;
++#pragma unroll
++                for (int j = 0; j < 4; j++)
++                    w |= (unsigned)clip1((int)((pw[i] >> (8 * j)) & 255) + r[4 * i + j]) << (8 * j);
++                rw[i] = w;
++                *(unsigned *)(dst + i * dp) = w;
++            }
++            /* coefficients (scan order, DC position 0) */
++            unsigned *co = (unsigned *)mb_coef(p, mb, luma ? 1 + blkidx_of(lane) : 19 + c8);
++#pragma unroll
++            for (int s2 = 0; s2 < 8; s2++)
++                co[s2] = ((unsigned)lev[zz_of(2 * s2)] & 0xffffu) | ((unsigned)lev[zz_of(2 * s2 + 1)] << 16);
++            if (luma)
++                m->nnz[blkidx_of(lane)] = nz;
++            else
++                m->nnz[16 + c8] = nz;
++        }
++        /* the right column (byte 3 of the right blocks' rows) is the left
++         * neighbour of the next MB; everybody has read lft / lftc first */
++        syncwarp();
++        if (luma && bx == 3) {
++#pragma unroll
++            for (int i = 0; i < 4; i++)
++                lft[4 * by + i] = rw[i] >> 24;
++        } else if (chroma && (b4 & 1)) {
++#pragma unroll
++            for (int i = 0; i < 4; i++)
++                lftc[pl][4 * by + i] = rw[i] >> 24;
++        }
++        if (lane < 16)
++            mb_coef(p, mb, 0)[lane] = (short)ldcs;
++        if (chroma && b4 == 0) {
++            short *co = mb_coef(p, mb, 17 + pl);
++            int n = 0;
++#pragma unroll
++            for (int k = 0; k < 4; k++) {
++                co[k] = cdl[k];
++                n += cdl[k] != 0;
++            }
++            m->nnz_dc[1 + pl] = n;
++        }
++        if (lane == 0) {
++            /* Intra16x16 codes either all 16 AC blocks or none */
++            m->type = CUH264_MB_I16;
++            m->i16mode = bm;
++            m->cmode = cm;
++            m->cbp = (lnz & 0xffffu ? 15 : 0) | (cbpc << 4);
++            m->qp = qp;
++            m->qpd = 0;
++            m->nnz_dc[0] = __builtin_popcount(ldcnz);
++            m->mv[0] = m->mv[1] = 0;
++            m->mvd[0] = m->mvd[1] = 0;
++            m->mvp[0] = m->mvp[1] = 0;
++            m->pskip[0] = m->pskip[1] = 0;
++        }
++        /* publish: all stores visible before the counter moves */
++        __nvvm_membar_gl();
++        syncwarp();
++        if (lane == 0)
++            prog[my] = mx + 1;
++    }
++}
++
++/* ------------------------------------------------------------------------ */
++/* CAVLC entropy coding                                                     */
++/* ------------------------------------------------------------------------ */
++
++DEV int nc_luma(const CUH264Params &p, int mb, int mx, int my, int bx, int by)
++{
++    const CUH264MBInfo *m = p.mb + mb;
++    int a = -1, b = -1;
++    if (bx > 0)
++        a = m->nnz[blkidx_of(by * 4 + bx - 1)];
++    else if (mx > 0)
++        a = p.mb[mb - 1].nnz[blkidx_of(by * 4 + 3)];
++    if (by > 0)
++        b = m->nnz[blkidx_of((by - 1) * 4 + bx)];
++    else if (my > 0)
++        b = p.mb[mb - p.mbw].nnz[blkidx_of(12 + bx)];
++    if (a >= 0 && b >= 0)
++        return (a + b + 1) >> 1;
++    if (a >= 0)
++        return a;
++    if (b >= 0)
++        return b;
++    return 0;
++}
++
++DEV int nc_chroma(const CUH264Params &p, int mb, int mx, int my, int pl, int blk)
++{
++    const CUH264MBInfo *m = p.mb + mb;
++    int bx = blk & 1, by = blk >> 1;
++    int a = -1, b = -1;
++    if (bx > 0)
++        a = m->nnz[16 + pl * 4 + blk - 1];
++    else if (mx > 0)
++        a = p.mb[mb - 1].nnz[16 + pl * 4 + by * 2 + 1];
++    if (by > 0)
++        b = m->nnz[16 + pl * 4 + blk - 2];
++    else if (my > 0)
++        b = p.mb[mb - p.mbw].nnz[16 + pl * 4 + 2 + bx];
++    if (a >= 0 && b >= 0)
++        return (a + b + 1) >> 1;
++    if (a >= 0)
++        return a;
++    if (b >= 0)
++        return b;
++    return 0;
++}
++
++/* one thread per (macroblock, slot): code one residual block */
++KERNEL void cuh264_cavlc(CUH264Params p)
++{
++    int gid = bid() * bdim() + tid();
++    if (gid >= p.mbn * CUH264_SLOTS)
++        return;
++    int mb = gid / CUH264_SLOTS, slot = gid % CUH264_SLOTS;
++    int mx = mb % p.mbw, my = mb / p.mbw;
++    const CUH264MBInfo *m = p.mb + mb;
++    int type = m->type, cbpl = m->cbp & 15, cbpc = m->cbp >> 4;
++    int coded = 0, maxnum = 16, start = 0, nC = 0;
++
++    if (type == CUH264_MB_PSKIP) {
++        coded = 0;
++    } else if (slot == 0) {
++        coded = type == CUH264_MB_I16;
++        if (coded)
++            nC = nc_luma(p, mb, mx, my, 0, 0);
++    } else if (slot <= 16) {
++        int b = slot - 1;
++        if (type == CUH264_MB_I16) {
++            coded = cbpl != 0;
++            start = 1;
++            maxnum = 15;
++        } else {
++            coded = (cbpl >> (b >> 2)) & 1;
++        }
++        if (coded)
++            nC = nc_luma(p, mb, mx, my, blkx_of(b), blky_of(b));
++    } else if (slot <= 18) {
++        coded = cbpc != 0;
++        maxnum = 4;
++        nC = -1;
++    } else {
++        int c = slot - 19;
++        coded = cbpc == 2;
++        start = 1;
++        maxnum = 15;
++        if (coded)
++            nC = nc_chroma(p, mb, mx, my, c >> 2, c & 3);
++    }
++    if (!coded) {
++        p.slot_len[gid] = 0;
++        return;
++    }
++    BW b;
++    bw_init(b, p.slot_bits + gid * CUH264_SLOT_WORDS, CUH264_SLOT_WORDS);
++    cavlc_residual(b, mb_coef(p, mb, slot) + start, maxnum, nC);
++    bw_flush(b);
++    p.slot_len[gid] = b.total;
++    if (b.ovf)
++        atomic_or_u32(p.stats + CUH264_STAT_ERROR, 1);
++}
++
++KERNEL void cuh264_mark_coded(CUH264Params p)
++{
++    int mb = bid() * bdim() + tid();
++    if (mb >= p.mbn)
++        return;
++    int skip = p.mb[mb].type == CUH264_MB_PSKIP;
++    p.coded_idx[mb] = skip ? -1 : mb;
++    if (skip)
++        atomic_add_u32(p.stats + CUH264_STAT_SKIP, 1);
++}
++
++/* single block (1024 threads) inclusive max scan, in place */
++KERNEL void cuh264_scan_max(int *data, int n)
++{
++    __shared__ int s[1024];
++    int t = tid();
++    int per = (n + 1023) >> 10;
++    int b = t * per, e = imin(n, b + per);
++    int v = -1;
++    for (int i = b; i < e; i++)
++        v = imax(v, data[i]);
++    s[t] = v;
++    __syncthreads();
++    for (int off = 1; off < 1024; off <<= 1) {
++        int o = t >= off ? s[t - off] : -1;
++        __syncthreads();
++        s[t] = imax(s[t], o);
++        __syncthreads();
++    }
++    int run = t > 0 ? s[t - 1] : -1;
++    for (int i = b; i < e; i++) {
++        run = imax(run, data[i]);
++        data[i] = run;
++    }
++}
++
++/* macroblock header (mb_skip_run, mb_type, prediction, cbp, qp delta) and
++ * the bit offsets of all parts inside the macroblock. Entry mbn writes the
++ * slice tail (trailing skip run + rbsp stop bit). */
++KERNEL void cuh264_mb_header(CUH264Params p)
++{
++    int mb = bid() * bdim() + tid();
++    if (mb > p.mbn)
++        return;
++    BW b;
++    bw_init(b, p.hdr_bits + mb * CUH264_HDR_WORDS, CUH264_HDR_WORDS);
++    int pslice = p.slice_type == 0;
++
++    if (mb == p.mbn) {
++        if (pslice) {
++            int last = p.coded_idx[p.mbn - 1];
++            int trailing = p.mbn - 1 - last;
++            if (trailing > 0)
++                bw_ue(b, trailing);
++        }
++        bw_put(b, 1, 1); /* rbsp_stop_one_bit */
++        bw_flush(b);
++        p.hdr_len[mb] = b.total;
++        p.mb_bits[mb] = b.total;
++        return;
++    }
++
++    const CUH264MBInfo *m = p.mb + mb;
++    if (m->type == CUH264_MB_PSKIP) {
++        p.hdr_len[mb] = 0;
++        p.mb_bits[mb] = 0;
++        return;
++    }
++    if (pslice) {
++        int prev = mb > 0 ? p.coded_idx[mb - 1] : -1;
++        bw_ue(b, mb - prev - 1);
++    }
++    int cbpl = m->cbp & 15, cbpc = m->cbp >> 4;
++    if (m->type == CUH264_MB_I16) {
++        int t = 1 + m->i16mode + 4 * cbpc + (cbpl ? 12 : 0);
++        bw_ue(b, pslice ? t + 5 : t);
++        bw_ue(b, m->cmode);
++        bw_se(b, m->qpd);
++    } else {
++        bw_ue(b, 0); /* P_L0_16x16 */
++        bw_se(b, m->mvd[0]);
++        bw_se(b, m->mvd[1]);
++        bw_ue(b, cuh264_inter_cbp_to_golomb[m->cbp]);
++        if (m->cbp)
++            bw_se(b, m->qpd);
++    }
++    bw_flush(b);
++    if (b.ovf)
++        atomic_or_u32(p.stats + CUH264_STAT_ERROR, 2);
++    int off = b.total;
++    p.hdr_len[mb] = off;
++    unsigned short *po = p.part_off + mb * CUH264_PARTS;
++    po[0] = 0;
++    for (int s = 0; s < CUH264_SLOTS; s++) {
++        po[1 + s] = off;
++        off += p.slot_len[mb * CUH264_SLOTS + s];
++    }
++    p.mb_bits[mb] = off;
++}
++
++/* exclusive scan of the macroblock bit lengths (single block of 1024),
++ * total size to stats, clears the output words that will be written */
++KERNEL void cuh264_scan_bits(CUH264Params p)
++{
++    __shared__ unsigned s[1024];
++    int t = tid();
++    int n = p.mbn + 1;
++    int per = (n + 1023) >> 10;
++    int b = t * per, e = imin(n, b + per);
++    unsigned v = 0;
++    for (int i = b; i < e; i++)
++        v += p.mb_bits[i];
++    s[t] = v;
++    __syncthreads();
++    for (int off = 1; off < 1024; off <<= 1) {
++        unsigned o = t >= off ? s[t - off] : 0;
++        __syncthreads();
++        s[t] += o;
++        __syncthreads();
++    }
++    unsigned run = (unsigned)p.sh_bits + (t > 0 ? s[t - 1] : 0);
++    for (int i = b; i < e; i++) {
++        p.mb_off[i] = run;
++        run += p.mb_bits[i];
++    }
++    unsigned total = (unsigned)p.sh_bits + s[1023];
++    if (t == 0)
++        p.stats[CUH264_STAT_BITS] = total;
++    int nw = (int)((total + 31) >> 5) + 1;
++    if (nw > p.out_words_cap) {
++        if (t == 0)
++            atomic_or_u32(p.stats + CUH264_STAT_ERROR, 4);
++        nw = p.out_words_cap;
++    }
++    for (int i = t; i < nw; i += 1024)
++        p.out_words[i] = 0;
++}
++
++/* scatter all parts into the output bitstream; thread per (mb, part) */
++KERNEL void cuh264_write(CUH264Params p)
++{
++    int gid = bid() * bdim() + tid();
++    int mb = gid / CUH264_PARTS, part = gid % CUH264_PARTS;
++    if (gid == 0)
++        copy_bits(p.out_words, 0, p.sh_words, p.sh_bits);
++    if (mb > p.mbn || (mb == p.mbn && part > 0))
++        return;
++    unsigned off = p.mb_off[mb];
++    const unsigned *src;
++    int nbits;
++    if (part == 0) {
++        src = p.hdr_bits + mb * CUH264_HDR_WORDS;
++        nbits = p.hdr_len[mb];
++    } else {
++        int s = mb * CUH264_SLOTS + part - 1;
++        src = p.slot_bits + s * CUH264_SLOT_WORDS;
++        nbits = p.slot_len[s];
++        off += p.part_off[mb * CUH264_PARTS + part];
++    }
++    if (nbits <= 0)
++        return;
++    if (((off + nbits + 31) >> 5) + 1 > (unsigned)p.out_words_cap)
++        return;
++    copy_bits(p.out_words, off, src, nbits);
++}
++
++/* ------------------------------------------------------------------------ */
++/* deblocking filter (8.7), wavefront over diagonals, 32 threads per MB     */
++/* ------------------------------------------------------------------------ */
++
++DEV void filter_line(unsigned char *q0p, int step, int bS, int alpha, int beta, int tc0, int chroma)
++{
++    int p0 = q0p[-step], p1 = q0p[-2 * step], q0 = q0p[0], q1 = q0p[step];
++    if (!(iabs(p0 - q0) < alpha && iabs(p1 - p0) < beta && iabs(q1 - q0) < beta))
++        return;
++    if (bS < 4) {
++        if (chroma) {
++            int tc = tc0 + 1;
++            int delta = clip3(-tc, tc, (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3);
++            q0p[-step] = clip1(p0 + delta);
++            q0p[0] = clip1(q0 - delta);
++        } else {
++            int p2 = q0p[-3 * step], q2 = q0p[2 * step];
++            int ap = iabs(p2 - p0), aq = iabs(q2 - q0);
++            int tc = tc0 + (ap < beta) + (aq < beta);
++            int delta = clip3(-tc, tc, (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3);
++            q0p[-step] = clip1(p0 + delta);
++            q0p[0] = clip1(q0 - delta);
++            if (ap < beta)
++                q0p[-2 * step] = p1 + clip3(-tc0, tc0, (p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1);
++            if (aq < beta)
++                q0p[step] = q1 + clip3(-tc0, tc0, (q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1);
++        }
++    } else {
++        if (chroma) {
++            q0p[-step] = (2 * p1 + p0 + q1 + 2) >> 2;
++            q0p[0] = (2 * q1 + q0 + p1 + 2) >> 2;
++        } else {
++            int p2 = q0p[-3 * step], q2 = q0p[2 * step];
++            int p3 = q0p[-4 * step], q3 = q0p[3 * step];
++            int ap = iabs(p2 - p0), aq = iabs(q2 - q0);
++            int strong = iabs(p0 - q0) < ((alpha >> 2) + 2);
++            if (ap < beta && strong) {
++                q0p[-step] = (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3;
++                q0p[-2 * step] = (p2 + p1 + p0 + q0 + 2) >> 2;
++                q0p[-3 * step] = (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3;
++            } else {
++                q0p[-step] = (2 * p1 + p0 + q1 + 2) >> 2;
++            }
++            if (aq < beta && strong) {
++                q0p[0] = (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3;
++                q0p[step] = (p0 + q0 + q1 + q2 + 2) >> 2;
++                q0p[2 * step] = (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3;
++            } else {
++                q0p[0] = (2 * q1 + q0 + p1 + 2) >> 2;
++            }
++        }
++    }
++}
++
++/* boundary strength of the edge between 4x4 blocks P and Q.
++ * Edge e (0 = macroblock edge), k = index of the 4x4 block along the edge.
++ * vert: vertical edge (P left of Q), otherwise horizontal (P above Q). */
++DEV int bs_edge(const CUH264MBInfo *q, const CUH264MBInfo *n, int e, int k, int vert)
++{
++    int qb = vert ? blkidx_of(k * 4 + e) : blkidx_of(e * 4 + k);
++    if (e == 0) {
++        if (n->type == CUH264_MB_I16 || q->type == CUH264_MB_I16)
++            return 4;
++        int pb = vert ? blkidx_of(k * 4 + 3) : blkidx_of(12 + k);
++        if (n->nnz[pb] || q->nnz[qb])
++            return 2;
++        if (iabs(n->mv[0] - q->mv[0]) >= 4 || iabs(n->mv[1] - q->mv[1]) >= 4)
++            return 1;
++        return 0;
++    }
++    if (q->type == CUH264_MB_I16)
++        return 3;
++    int pb = vert ? blkidx_of(k * 4 + e - 1) : blkidx_of((e - 1) * 4 + k);
++    if (q->nnz[pb] || q->nnz[qb])
++        return 2;
++    return 0;
++}
++
++DEV void deblock_edge(unsigned char *q0p, int step, int bS, int qpav, int chroma)
++{
++    if (!bS)
++        return;
++    int ia = clip3(0, 51, qpav), ib = clip3(0, 51, qpav);
++    int alpha = cuh264_alpha[ia], beta = cuh264_beta[ib];
++    int tc0 = bS < 4 ? cuh264_tc0[ia][bS - 1] : 0;
++    filter_line(q0p, step, bS, alpha, beta, tc0, chroma);
++}
++
++/* Deblocking wavefront. In H.264 order (MBs in raster order, per MB first
++ * the vertical edges left to right, then the horizontal edges top to
++ * bottom) MB (x, y) needs MB (x-1, y) completely and, for its top edge, the
++ * final rows above: MB (x, y-1) and the left edge filtering of MB
++ * (x+1, y-1). Luma and chroma are independent planes and run as two
++ * separate wavefronts: one block (64 threads) per MB row, warp 0 filters
++ * luma, warp 1 chroma, each with its own progress counters (wf_sync[1 + y]
++ * luma, wf_sync[1 + mbh + y] chroma) and no block wide barriers.
++ * Per MB and warp:
++ *  - the own pixels and macroblock infos were prefetched into registers
++ *    during the previous MB (nobody modifies them before this MB),
++ *  - the columns left of the MB are the final columns of the previous MB
++ *    and are kept from the shared tile,
++ *  - the vertical edges only touch the MB's own rows, so they are filtered
++ *    before waiting for the row above,
++ *  - after the wait the rows above are loaded and the horizontal edges
++ *    filtered; filtering itself is unchanged (filter_line).
++ * Tiles: luma Y[r][c] = pixel (16x - 4 + c, 16y - 4 + r), chroma
++ * C[pl][r][c] = (8x - 4 + c, 8y - 2 + r). Chroma filtering only changes p0
++ * and q0. */
++KERNEL __attribute__((launch_bounds(64, 16))) void cuh264_deblock_rows(CUH264Params p)
++{
++    __shared__ __align__(4) unsigned char Y[20][20];
++    __shared__ __align__(4) unsigned char C[2][10][12];
++    __shared__ __align__(16) CUH264MBInfo info[2][3]; /* per warp: q, left, top */
++    int t = tid(), lane = t & 31, wp = t >> 5;
++    const int rp = p.rec_pitch, rcp = p.recc_pitch;
++    /* rows are taken in order; with fewer blocks than rows a block filters
++     * several rows one after the other */
++    for (;;) {
++    int my = wf_take_row(p);
++    if (my >= p.mbh)
++        return;
++        volatile int *prog = p.wf_sync + 1 + (wp ? p.mbh : 0);
++        const unsigned *mi = (const unsigned *)p.mb;
++        unsigned *iq = (unsigned *)&info[wp][0], *il = (unsigned *)&info[wp][1], *it = (unsigned *)&info[wp][2];
++
++        /* prefetch of MB x: luma 2 words (rows L >> 2 and 8 + (L >> 2), word
++         * L & 3), chroma 1 word (plane L >> 4, row (L >> 1) & 7, word L & 1);
++         * info word L & 15 of the MB (lanes 0..15) or of the MB above (16..31) */
++        unsigned pf0 = 0, pf1 = 0, pfi = 0;
++    #define DBK_PREFETCH(x) do {                                                                       \
++            int mb_ = my * p.mbw + (x);                                                                \
++            if (wp == 0) {                                                                             \
++                const unsigned *s_ = (const unsigned *)(p.rec_y + (16 * my + (lane >> 2)) * rp + 16 * (x)) + (lane & 3); \
++                pf0 = s_[0];                                                                           \
++                pf1 = s_[2 * rp];                                                                      \
++            } else {                                                                                   \
++                const unsigned char *pp_ = (lane >> 4) ? p.rec_v : p.rec_u;                            \
++                pf0 = ((const unsigned *)(pp_ + (8 * my + ((lane >> 1) & 7)) * rcp + 8 * (x)))[lane & 1]; \
++            }                                                                                          \
++            int n_ = lane < 16 ? mb_ : (my > 0 ? mb_ - p.mbw : mb_);                                   \
++            pfi = mi[n_ * 16 + (lane & 15)];                                                           \
++        } while (0)
++        DBK_PREFETCH(0);
++        unsigned strip = 0; /* luma: Y row 4 + lane, columns 16..19 of the previous MB */
++
++        for (int mx = 0; mx < p.mbw; mx++) {
++            /* tile and infos of this MB */
++            if (lane < 16) {
++                unsigned old = iq[lane];
++                il[lane] = old; /* left = previous MB (unused at x = 0) */
++                iq[lane] = pfi;
++            } else
++                it[lane - 16] = pfi;
++            if (wp == 0) {
++                *(unsigned *)&Y[4 + (lane >> 2)][4 + 4 * (lane & 3)] = pf0;
++                *(unsigned *)&Y[12 + (lane >> 2)][4 + 4 * (lane & 3)] = pf1;
++                if (lane < 16)
++                    *(unsigned *)&Y[4 + lane][0] = strip;
++            } else {
++                int pl = lane >> 4, r = (lane >> 1) & 7, w = lane & 1;
++                unsigned char *row = C[pl][2 + r];
++                if (w == 0) /* columns 8x-4..8x-1 = columns 8..11 of the previous tile */
++                    *(unsigned *)&row[0] = *(const unsigned *)&row[8];
++                syncwarp();
++                *(unsigned *)&row[4 + 4 * w] = pf0;
++            }
++            if (mx + 1 < p.mbw)
++                DBK_PREFETCH(mx + 1);
++            syncwarp();
++
++            /* boundary strengths: lane = (horizontal, edge, segment) */
++            int bs;
++            {
++                int hor = lane >> 4, e = (lane >> 2) & 3, k = lane & 3;
++                int avail = e > 0 || (hor ? my > 0 : mx > 0);
++                bs = avail ? bs_edge(&info[wp][0], &info[wp][hor ? 2 : 1], e, k, !hor) : 0;
++            }
++            int qpq = info[wp][0].qp;
++            int qpl = mx > 0 ? info[wp][1].qp : qpq, qpt = info[wp][2].qp; /* no left MB at x = 0 */
++
++            if (wp == 0) {
++                /* luma: line = row (vertical edges) / column (horizontal edges) */
++                /* the 8 strengths of this lane's line, 4 bits each */
++                int seg = (lane & 15) >> 2;
++                unsigned bsp = 0;
++    #pragma unroll
++                for (int k = 0; k < 8; k++)
++                    bsp |= shfl_idx(bs, 4 * k + seg) << (4 * k);
++                if (lane < 16) {
++                    unsigned char *r = &Y[4 + lane][4];
++                    deblock_edge(r, 1, bsp & 15, (qpl + qpq + 1) >> 1, 0);
++                    deblock_edge(r + 4, 1, (bsp >> 4) & 15, qpq, 0);
++                    deblock_edge(r + 8, 1, (bsp >> 8) & 15, qpq, 0);
++                    deblock_edge(r + 12, 1, (bsp >> 12) & 15, qpq, 0);
++                }
++                /* rows above: final once MB (x+1, y-1) is done */
++                if (my > 0) {
++                    if (lane == 0) {
++                        int need = imin(mx + 2, p.mbw);
++                        while (prog[my - 1] < need)
++                            ;
++                    }
++                    syncwarp();
++                    if (lane < 16) {
++                        volatile const unsigned *src = (volatile const unsigned *)(p.rec_y + (16 * my - 4 + (lane >> 2)) * rp + 16 * mx);
++                        *(unsigned *)&Y[lane >> 2][4 + 4 * (lane & 3)] = src[lane & 3];
++                    }
++                }
++                syncwarp();
++                if (lane < 16) {
++                    unsigned char *c = &Y[4][4 + lane];
++                    deblock_edge(c, 20, (bsp >> 16) & 15, (qpt + qpq + 1) >> 1, 0);
++                    deblock_edge(c + 80, 20, (bsp >> 20) & 15, qpq, 0);
++                    deblock_edge(c + 160, 20, (bsp >> 24) & 15, qpq, 0);
++                    deblock_edge(c + 240, 20, bsp >> 28, qpq, 0);
++                }
++                syncwarp();
++                /* write back: the 3 rows above (own columns), the MB rows with
++                 * the 4 columns to the left; keep columns 16..19 as next strip */
++                unsigned *dst = (unsigned *)(p.rec_y + (16 * my - 4) * rp + 16 * mx - 4);
++                for (int i = lane; i < 92; i += 32) {
++                    int r, w;
++                    if (i < 12) {
++                        r = 1 + i / 4;
++                        w = 1 + (i & 3);
++                        if (my == 0)
++                            continue;
++                    } else {
++                        r = 4 + (i - 12) / 5;
++                        w = (i - 12) % 5;
++                        if (w == 0 && mx == 0)
++                            continue;
++                    }
++                    dst[r * (rp >> 2) + w] = *(const unsigned *)&Y[r][4 * w];
++                }
++                if (lane < 16)
++                    strip = *(const unsigned *)&Y[4 + lane][16];
++            } else {
++                /* chroma: lane = (plane, line); edges 0 and 2 of the luma grid */
++                int seg = (lane & 7) >> 1;
++                int bv0 = (int)shfl_idx(bs, 0 + seg), bv1 = (int)shfl_idx(bs, 8 + seg);
++                int bh0 = (int)shfl_idx(bs, 16 + seg), bh1 = (int)shfl_idx(bs, 24 + seg);
++                int cq = chroma_qp(qpq);
++                int pl = (lane >> 3) & 1, ln = lane & 7;
++                if (lane < 16) {
++                    unsigned char *r = &C[pl][2 + ln][4];
++                    deblock_edge(r, 1, bv0, (chroma_qp(qpl) + cq + 1) >> 1, 1);
++                    deblock_edge(r + 4, 1, bv1, cq, 1);
++                }
++                if (my > 0) {
++                    if (lane == 0) {
++                        int need = imin(mx + 2, p.mbw);
++                        while (prog[my - 1] < need)
++                            ;
++                    }
++                    syncwarp();
++                    if (lane < 8) {
++                        int q = lane >> 2, r = (lane >> 1) & 1, w = lane & 1;
++                        volatile const unsigned *src = (volatile const unsigned *)((q ? p.rec_v : p.rec_u) +
++                                                                                  (8 * my - 2 + r) * rcp + 8 * mx);
++                        *(unsigned *)&C[q][r][4 + 4 * w] = src[w];
++                    }
++                }
++                syncwarp();
++                if (lane < 16) {
++                    unsigned char *c = &C[pl][2][4 + ln];
++                    deblock_edge(c, 12, bh0, (chroma_qp(qpt) + cq + 1) >> 1, 1);
++                    deblock_edge(c + 48, 12, bh1, cq, 1);
++                }
++                syncwarp();
++                /* write back: row 8y-1 (own columns), rows 8y..8y+7 from 8x-4 */
++                for (int i = lane; i < 52; i += 32) {
++                    int q, r, w;
++                    if (i < 4) {
++                        q = i >> 1;
++                        r = 1;
++                        w = 1 + (i & 1);
++                        if (my == 0)
++                            continue;
++                    } else {
++                        int j = i - 4;
++                        q = j / 24;
++                        r = 2 + (j % 24) / 3;
++                        w = (j % 24) % 3;
++                        if (w == 0 && mx == 0)
++                            continue;
++                    }
++                    ((unsigned *)((q ? p.rec_v : p.rec_u) + (8 * my - 2 + r) * rcp + 8 * mx - 4))[w] =
++                        *(const unsigned *)&C[q][r][4 * w];
++                }
++            }
++            /* publish: all lanes' stores are visible before the counter moves */
++            __nvvm_membar_gl();
++            syncwarp();
++            if (lane == 0)
++                prog[my] = mx + 1;
++        }
++    #undef DBK_PREFETCH
++    }
++}
++
++/* ------------------------------------------------------------------------ */
++/* reference preparation: border padding and half-pel planes                */
++/* ------------------------------------------------------------------------ */
++
++/* Edge replication into the padding. grid: x = plane (0 Y, 1 U, 2 V),
++ * y = 4 padded rows, 64 threads (16 per row), word stores. Only border
++ * pixels are touched. */
++KERNEL void cuh264_pad(CUH264Params p)
++{
++    int pl = (int)blockIdx.x, t = tid();
++    unsigned char *base = pl == 0 ? p.rec_y : pl == 1 ? p.rec_u : p.rec_v;
++    int pad = pl ? CUH264_PADC : CUH264_PADY;
++    int w = pl ? p.w16 >> 1 : p.w16, h = pl ? p.h16 >> 1 : p.h16;
++    int pitch = pl ? p.recc_pitch : p.rec_pitch;
++    int y = 4 * (int)blockIdx.y + (t >> 4) - pad, k = t & 15;
++    if (y >= h + pad)
++        return;
++    const unsigned char *src = base + clip3(0, h - 1, y) * pitch;
++    unsigned *dst = (unsigned *)(base + y * pitch - pad); /* word i = columns 4i - pad .. */
++    if (y < 0 || y >= h) {
++        for (int i = k; i < (w + 2 * pad) >> 2; i += 16)
++            dst[i] = hp_word(src, 4 * i - pad, w);
++    } else {
++        int pw = pad >> 2; /* words per side */
++        if (k < 2 * pw) {
++            int i = k < pw ? k : (w >> 2) + k;
++            dst[i] = hp_word(src, 4 * i - pad, w);
++        }
++    }
++}
++
++/* Half-pel planes (8.4.2.2.1) of the padded reference: b (horizontal),
++ * h (vertical), j (centre). The input comes from the inner picture with
++ * clamped coordinates, which is exactly the padded plane, so this does not
++ * depend on cuh264_pad. A thread computes 4 x HP_ROWS pixels of each plane
++ * with the 6-tap filters on registers, streaming down the rows; neighbour
++ * columns come from the adjacent lanes. Block: 32 x 4 threads = 128 x 32
++ * pixels. */
++#define HP_ROWS 8
++DEV int tap6(int a, int b, int c, int d, int e, int f) { return a - 5 * b + 20 * c + 20 * d - 5 * e + f; }
++
++KERNEL void cuh264_hpel(CUH264Params p)
++{
++    int lane = tid() & 31;
++    int xo = ((int)blockIdx.x * 32 + lane) * 4 - CUH264_PADY;
++    int yo = ((int)blockIdx.y * 4 + (tid() >> 5)) * HP_ROWS - CUH264_PADY;
++    int store = xo < p.w16 + CUH264_PADY;
++    const int rp = p.rec_pitch;
++    int pix[6][4], hb[6][4]; /* sliding windows: pixels at xo+k, b-sums at xo+k+1/2 */
++#pragma unroll
++    for (int i = 0; i < HP_ROWS + 5; i++) {
++        const unsigned char *row = p.rec_y + clip3(0, p.h16 - 1, yo - 2 + i) * rp;
++        unsigned l = hp_word(row, xo - 4, p.w16), c = hp_word(row, xo, p.w16), r = hp_word(row, xo + 4, p.w16);
++        int q[9]; /* columns xo-2 .. xo+6 */
++        q[0] = (l >> 16) & 255; q[1] = l >> 24;
++#pragma unroll
++        for (int k = 0; k < 4; k++)
++            q[2 + k] = (c >> (8 * k)) & 255;
++#pragma unroll
++        for (int k = 0; k < 3; k++)
++            q[6 + k] = (r >> (8 * k)) & 255;
++        /* shift the windows */
++#pragma unroll
++        for (int j = 0; j < 5; j++)
++#pragma unroll
++            for (int k = 0; k < 4; k++) {
++                pix[j][k] = pix[j + 1][k];
++                hb[j][k] = hb[j + 1][k];
++            }
++#pragma unroll
++        for (int k = 0; k < 4; k++) {
++            pix[5][k] = q[k + 2];
++            hb[5][k] = tap6(q[k], q[k + 1], q[k + 2], q[k + 3], q[k + 4], q[k + 5]);
++        }
++        if (i >= 5) {
++            int y = yo + i - 5;
++            unsigned wb = 0, wh = 0, wj = 0;
++#pragma unroll
++            for (int k = 0; k < 4; k++) {
++                int vb = clip1((hb[2][k] + 16) >> 5);
++                int vh = clip1((tap6(pix[0][k], pix[1][k], pix[2][k], pix[3][k], pix[4][k], pix[5][k]) + 16) >> 5);
++                int vj = clip1((tap6(hb[0][k], hb[1][k], hb[2][k], hb[3][k], hb[4][k], hb[5][k]) + 512) >> 10);
++                wb |= (unsigned)vb << (8 * k);
++                wh |= (unsigned)vh << (8 * k);
++                wj |= (unsigned)vj << (8 * k);
++            }
++            if (store && y < p.h16 + CUH264_PADY) {
++                int o = y * rp + xo;
++                *(unsigned *)(p.ref_hh + o) = wb;
++                *(unsigned *)(p.ref_hv + o) = wh;
++                *(unsigned *)(p.ref_hc + o) = wj;
++            }
++        }
++    }
++}
++
++/* remember the final motion field for temporal candidates */
++KERNEL void cuh264_save_mv(CUH264Params p)
++{
++    int mb = bid() * bdim() + tid();
++    if (mb >= p.mbn)
++        return;
++    const CUH264MBInfo *m = p.mb + mb;
++    p.mv_prev[mb] = p.slice_type == 0 ? mvpack(m->mv[0], m->mv[1]) : 0;
++}
+diff --git FFmpeg.orig/libavcodec/cuh264/cuh264_tables.h FFmpeg/libavcodec/cuh264/cuh264_tables.h
+new file mode 100644
+--- /dev/null
++++ FFmpeg/libavcodec/cuh264/cuh264_tables.h
+@@ -0,0 +1,188 @@
++/* Generated by tools/gen_tables.py from the FFmpeg H.264 decoder sources.
++ * Do not edit by hand.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later (tables derived from FFmpeg) */
++#ifndef CUH264_TABLES_H
++#define CUH264_TABLES_H
++
++#ifndef CUH264_TABLE
++#define CUH264_TABLE static const
++#endif
++
++/* coeff_token, indexed [nC class][TotalCoeff * 4 + TrailingOnes] */
++CUH264_TABLE unsigned char cuh264_coeff_token_len[4][68] = {
++    {1,0,0,0,6,2,0,0,8,6,3,0,9,8,7,5,10,9,8,6,11,10,9,7,13,11,10,8,13,13,11,9,13,13,13,10,14,14,13,11,14,14,14,13,15,15,14,14,15,15,15,14,16,15,15,15,16,16,16,15,16,16,16,16,16,16,16,16},
++    {2,0,0,0,6,2,0,0,6,5,3,0,7,6,6,4,8,6,6,4,8,7,7,5,9,8,8,6,11,9,9,6,11,11,11,7,12,11,11,9,12,12,12,11,12,12,12,11,13,13,13,12,13,13,13,13,13,14,13,13,14,14,14,13,14,14,14,14},
++    {4,0,0,0,6,4,0,0,6,5,4,0,6,5,5,4,7,5,5,4,7,5,5,4,7,6,6,4,7,6,6,4,8,7,7,5,8,8,7,6,9,8,8,7,9,9,8,8,9,9,9,8,10,9,9,9,10,10,10,10,10,10,10,10,10,10,10,10},
++    {6,0,0,0,6,6,0,0,6,6,6,0,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6}
++};
++
++CUH264_TABLE unsigned char cuh264_coeff_token_bits[4][68] = {
++    {1,0,0,0,5,1,0,0,7,4,1,0,7,6,5,3,7,6,5,3,7,6,5,4,15,6,5,4,11,14,5,4,8,10,13,4,15,14,9,4,11,10,13,12,15,14,9,12,11,10,13,8,15,1,9,12,11,14,13,8,7,10,9,12,4,6,5,8},
++    {3,0,0,0,11,2,0,0,7,7,3,0,7,10,9,5,7,6,5,4,4,6,5,6,7,6,5,8,15,6,5,4,11,14,13,4,15,10,9,4,11,14,13,12,8,10,9,8,15,14,13,12,11,10,9,12,7,11,6,8,9,8,10,1,7,6,5,4},
++    {15,0,0,0,15,14,0,0,11,15,13,0,8,12,14,12,15,10,11,11,11,8,9,10,9,14,13,9,8,10,9,8,15,14,13,13,11,14,10,12,15,10,13,12,11,14,9,12,8,10,13,8,13,7,9,12,9,12,11,10,5,8,7,6,1,4,3,2},
++    {3,0,0,0,0,1,0,0,4,5,6,0,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63}
++};
++
++/* coeff_token for chroma DC (nC == -1), indexed [TotalCoeff * 4 + TrailingOnes] */
++CUH264_TABLE unsigned char cuh264_cdc_coeff_token_len[20] = {
++    2,0,0,0,6,1,0,0,6,6,3,0,6,7,7,6,
++    6,8,8,7
++};
++
++CUH264_TABLE unsigned char cuh264_cdc_coeff_token_bits[20] = {
++    1,0,0,0,7,1,0,0,4,6,1,0,3,3,2,5,
++    2,3,2,0
++};
++
++/* total_zeros, indexed [TotalCoeff - 1][total_zeros] */
++CUH264_TABLE unsigned char cuh264_total_zeros_len[16][16] = {
++    {1,3,3,4,4,5,5,6,6,7,7,8,8,9,9,9},
++    {3,3,3,3,3,4,4,4,4,5,5,6,6,6,6,0},
++    {4,3,3,3,4,4,3,3,4,5,5,6,5,6,0,0},
++    {5,3,4,4,3,3,3,4,3,4,5,5,5,0,0,0},
++    {4,4,4,3,3,3,3,3,4,5,4,5,0,0,0,0},
++    {6,5,3,3,3,3,3,3,4,3,6,0,0,0,0,0},
++    {6,5,3,3,3,2,3,4,3,6,0,0,0,0,0,0},
++    {6,4,5,3,2,2,3,3,6,0,0,0,0,0,0,0},
++    {6,6,4,2,2,3,2,5,0,0,0,0,0,0,0,0},
++    {5,5,3,2,2,2,4,0,0,0,0,0,0,0,0,0},
++    {4,4,3,3,1,3,0,0,0,0,0,0,0,0,0,0},
++    {4,4,2,1,3,0,0,0,0,0,0,0,0,0,0,0},
++    {3,3,1,2,0,0,0,0,0,0,0,0,0,0,0,0},
++    {2,2,1,0,0,0,0,0,0,0,0,0,0,0,0,0},
++    {1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
++    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}
++};
++
++CUH264_TABLE unsigned char cuh264_total_zeros_bits[16][16] = {
++    {1,3,2,3,2,3,2,3,2,3,2,3,2,3,2,1},
++    {7,6,5,4,3,5,4,3,2,3,2,3,2,1,0,0},
++    {5,7,6,5,4,3,4,3,2,3,2,1,1,0,0,0},
++    {3,7,5,4,6,5,4,3,3,2,2,1,0,0,0,0},
++    {5,4,3,7,6,5,4,3,2,1,1,0,0,0,0,0},
++    {1,1,7,6,5,4,3,2,1,1,0,0,0,0,0,0},
++    {1,1,5,4,3,3,2,1,1,0,0,0,0,0,0,0},
++    {1,1,1,3,3,2,2,1,0,0,0,0,0,0,0,0},
++    {1,0,1,3,2,1,1,1,0,0,0,0,0,0,0,0},
++    {1,0,1,3,2,1,1,0,0,0,0,0,0,0,0,0},
++    {0,1,1,2,1,3,0,0,0,0,0,0,0,0,0,0},
++    {0,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0},
++    {0,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0},
++    {0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0},
++    {0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
++    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}
++};
++
++CUH264_TABLE unsigned char cuh264_cdc_total_zeros_len[3][4] = {
++    {1,2,3,3},
++    {1,2,2,0},
++    {1,1,0,0}
++};
++
++CUH264_TABLE unsigned char cuh264_cdc_total_zeros_bits[3][4] = {
++    {1,1,1,0},
++    {1,1,0,0},
++    {1,0,0,0}
++};
++
++/* run_before, indexed [min(zerosLeft, 7) - 1][run_before] */
++CUH264_TABLE unsigned char cuh264_run_len[7][16] = {
++    {1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
++    {1,2,2,0,0,0,0,0,0,0,0,0,0,0,0,0},
++    {2,2,2,2,0,0,0,0,0,0,0,0,0,0,0,0},
++    {2,2,2,3,3,0,0,0,0,0,0,0,0,0,0,0},
++    {2,2,3,3,3,3,0,0,0,0,0,0,0,0,0,0},
++    {2,3,3,3,3,3,3,0,0,0,0,0,0,0,0,0},
++    {3,3,3,3,3,3,3,4,5,6,7,8,9,10,11,0}
++};
++
++CUH264_TABLE unsigned char cuh264_run_bits[7][16] = {
++    {1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
++    {1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
++    {3,2,1,0,0,0,0,0,0,0,0,0,0,0,0,0},
++    {3,2,1,1,0,0,0,0,0,0,0,0,0,0,0,0},
++    {3,2,3,2,1,0,0,0,0,0,0,0,0,0,0,0},
++    {3,0,1,3,2,5,4,0,0,0,0,0,0,0,0,0},
++    {7,6,5,4,3,2,1,1,1,1,1,1,1,1,1,0}
++};
++
++/* deblocking filter, indexed by indexA / indexB (0..51) */
++CUH264_TABLE unsigned char cuh264_alpha[52] = {
++    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
++    4,4,5,6,7,8,9,10,12,13,15,17,20,22,25,28,
++    32,36,40,45,50,56,63,71,80,90,101,113,127,144,162,182,
++    203,226,255,255
++};
++
++CUH264_TABLE unsigned char cuh264_beta[52] = {
++    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
++    2,2,2,3,3,3,3,4,4,4,6,6,7,7,8,8,
++    9,9,10,10,11,11,12,12,13,13,14,14,15,15,16,16,
++    17,17,18,18
++};
++
++/* tC0, indexed [indexA][bS - 1] */
++CUH264_TABLE unsigned char cuh264_tc0[52][3] = {
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,0},
++    {0,0,1},
++    {0,0,1},
++    {0,0,1},
++    {0,0,1},
++    {0,1,1},
++    {0,1,1},
++    {1,1,1},
++    {1,1,1},
++    {1,1,1},
++    {1,1,1},
++    {1,1,2},
++    {1,1,2},
++    {1,1,2},
++    {1,1,2},
++    {1,2,3},
++    {1,2,3},
++    {2,2,3},
++    {2,2,4},
++    {2,3,4},
++    {2,3,4},
++    {3,3,5},
++    {3,4,6},
++    {3,4,6},
++    {4,5,7},
++    {4,5,8},
++    {4,6,9},
++    {5,7,10},
++    {6,8,11},
++    {6,8,13},
++    {7,10,14},
++    {8,11,16},
++    {9,12,18},
++    {10,13,20},
++    {11,15,23},
++    {13,17,25}
++};
++
++/* coded_block_pattern (inter) -> codeNum of me(v) */
++CUH264_TABLE unsigned char cuh264_inter_cbp_to_golomb[48] = {
++    0,2,3,7,4,8,17,13,5,18,9,14,10,15,16,11,
++    1,32,33,36,34,37,44,40,35,45,38,41,39,42,43,19,
++    6,24,25,20,26,21,46,28,27,47,22,29,23,30,31,12
++};
++
++#endif /* CUH264_TABLES_H */
+diff --git FFmpeg.orig/libavcodec/cuh264/cuh264enc.c FFmpeg/libavcodec/cuh264/cuh264enc.c
+new file mode 100644
+--- /dev/null
++++ FFmpeg/libavcodec/cuh264/cuh264enc.c
+@@ -0,0 +1,1274 @@
++/*
++ * cuh264 - H.264 encoder running entirely on CUDA cores (no NVENC needed)
++ *
++ * Host side: resource management, kernel scheduling, rate control and the
++ * few syntax elements that are written once per picture (SPS, PPS, slice
++ * header, NAL framing). Everything per macroblock happens on the GPU.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#ifdef HAVE_AV_CONFIG_H
++#include "libavutil/time.h"
++#else
++#include <sys/time.h>
++#endif
++
++#include "cuh264enc.h"
++#include "cuh264_common.h"
++
++#define ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
++#define MINI(a, b) ((a) < (b) ? (a) : (b))
++#define MAXI(a, b) ((a) > (b) ? (a) : (b))
++#define CLIP(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (hi) : (v)))
++
++typedef struct RateControl {
++    double bits_per_frame;
++    double budget;          /* accumulated target - actual bits */
++    double c[2];            /* model bits = c * cost / qstep^alpha, [0] P, [1] I */
++    double alpha[2];
++    int have[2];            /* 0 = prior only, else number of updates */
++    double qp_p;            /* QP of the last P picture */
++    double vbv_fill;        /* bits in the (leaky bucket) buffer */
++    int frames;
++} RateControl;
++
++struct CUH264Enc {
++    CudaFunctions *cu;
++    CUcontext ctx;
++    CUstream stream;            /* S: caller's stream (input, ME, MB coding) */
++    CUstream s_ent;             /* E: entropy coding + download */
++    CUstream s_ref;             /* R: deblocking, padding, half-pel planes */
++    CUevent ev_mb;              /* MB coding of the current picture done (S) */
++    CUevent ev_ref;             /* reference picture ready (R) */
++    int ref_pending;            /* ev_ref recorded and not yet waited for */
++    CUmodule mod;
++    CUfunction k_load, k_intra_cost, k_me_l2, k_me_l1, k_me_l0, k_me_sub;
++    CUfunction k_mvpred, k_skipbias, k_inter_mb, k_intra_rows, k_cavlc, k_mark_coded;
++    CUfunction k_scan_max, k_mb_header, k_scan_bits, k_write, k_deblock_rows, k_pad, k_hpel, k_save_mv;
++
++    CUH264EncConfig cfg;
++    CUH264Params p;
++
++    /* device allocations */
++    CUdeviceptr cur[3];
++    CUdeviceptr l1[2], l2[2];
++    CUdeviceptr recbuf[2][3];   /* padded planes, base pointers */
++    CUdeviceptr hpel[3];
++    CUdeviceptr mbinfo, coef, mv_l2, mv_l1, mv_fp, mv_prev, me_cost, stats, qp_mb;
++    CUdeviceptr slot_bits, slot_len, hdr_bits, hdr_len, part_off, mb_bits, mb_off, coded_idx;
++    CUdeviceptr out_words, wf_sync, dbk_sync;
++    CUdeviceptr stage[3];
++    size_t stage_size[3];
++    size_t rec_off, recc_off;
++    int cur_rec;                /* index of the reconstruction buffer of the current picture */
++    int cur_low;                /* index of the pyramid buffer of the current picture */
++
++    int level_idc;
++    int profile_idc;
++    int frame_count;
++    int frames_since_idr;
++    int frames_since_intra;
++    double sc_ratio;            /* running average of inter / intra cost */
++    int frame_num;
++    int idr_count;
++
++    uint8_t headers[256];
++    size_t headers_size;
++
++    uint32_t *words;
++    size_t words_cap;
++    uint8_t *out;
++    size_t out_cap;
++
++    RateControl rc;
++    double last_us;
++    int dbk_blocks; /* deblocking blocks (rows in flight) */
++
++    /* optional per stage profiling (CUH264_PROFILE=1), adds synchronisation */
++    int profile;
++    double prof_last;
++    double prof[16];
++    int prof_frames[2];
++#ifdef CUH264_TRACE
++    /* GPU timeline of P pictures (CUH264_TRACE=1; tools build only): events
++     * on all three streams, read one picture later */
++    int tr_on, tr_cur, tr_n, tr_p[2];
++    CUresult (*tr_elapsed)(float *, CUevent, CUevent);
++    CUevent tr_ev[2][32];
++    double tr_sum[32], tr_period;
++#endif
++};
++
++#ifdef CUH264_TRACE
++#include <dlfcn.h>
++enum { TR_START, TR_LOAD, TR_INTRA, TR_L2, TR_L1, TR_L0_GO, TR_L0, TR_SUB, TR_MB_GO, TR_MODE, TR_MB,
++       TR_ENT, TR_DBK_GO, TR_DBK, TR_PAD, TR_HPEL, TR_E1, TR_E2, TR_E3, TR_E4, TR_E5, TR_E6, TR_NB };
++static const char *const tr_names[TR_NB] = {
++    "start (S)", "load (S)", "intra cost (S)", "me 1/4 (S)", "me 1/2 (S)", "ref ready (S)", "me fullpel (S)",
++    "me subpel (S)", "rc done (S)", "mvpred/skip (S)", "mb coding (S)", "entropy (E)", "deblock go (R)",
++    "deblock (R)", "pad (R)", "hpel (R)", "cavlc (E)", "mark_coded (E)", "scan_max (E)", "mb_header (E)",
++    "scan_bits (E)", "write (E)",
++};
++#define TR(e, id, st) do { if ((e)->tr_on) (e)->cu->cuEventRecord((e)->tr_ev[(e)->tr_cur][id], st); } while (0)
++#else
++#define TR(e, id, st) do { } while (0)
++#endif
++
++enum { PS_LOAD, PS_INTRACOST, PS_ME_L2, PS_ME_L1, PS_ME_L0, PS_ME_SUB, PS_RC, PS_MODE, PS_MB, PS_ENTROPY,
++       PS_DEBLOCK, PS_REF, PS_OUT, PS_NB };
++static const char *const prof_names[PS_NB] = {
++    "load+lowres", "intra cost", "me 1/4 res", "me 1/2 res", "me fullpel", "me subpel", "rc sync",
++    "mv pred/skip", "mb coding", "entropy coding", "deblocking", "pad+hpel", "download+nal",
++};
++
++/* ------------------------------------------------------------------------ */
++
++static void enc_log(CUH264Enc *e, int level, const char *fmt, ...)
++{
++    va_list vl;
++    va_start(vl, fmt);
++    if (e->cfg.log) {
++        e->cfg.log(e->cfg.log_opaque, level, fmt, vl);
++    } else if (level <= CUH264_LOG_WARNING) {
++        vfprintf(stderr, fmt, vl);
++    }
++    va_end(vl);
++}
++
++static double now_us(void);
++
++static void prof_mark(CUH264Enc *e, int stage)
++{
++    if (!e->profile)
++        return;
++    e->cu->cuStreamSynchronize(e->stream);
++    if (e->s_ent)
++        e->cu->cuStreamSynchronize(e->s_ent);
++    if (e->s_ref)
++        e->cu->cuStreamSynchronize(e->s_ref);
++    double t = now_us();
++    if (stage >= 0)
++        e->prof[stage] += t - e->prof_last;
++    e->prof_last = t;
++}
++
++static int cu_check(CUH264Enc *e, CUresult r, const char *what)
++{
++    if (r == CUDA_SUCCESS)
++        return 0;
++    const char *name = "unknown";
++    if (e->cu->cuGetErrorName)
++        e->cu->cuGetErrorName(r, &name);
++    enc_log(e, CUH264_LOG_ERROR, "cuh264: %s failed: %s (%d)\n", what, name, (int)r);
++    return -1;
++}
++
++#define CK(x) do { if (cu_check(e, (x), #x) < 0) return -1; } while (0)
++
++static double now_us(void)
++{
++#ifdef HAVE_AV_CONFIG_H
++    return (double)av_gettime_relative();
++#else
++    struct timeval tv;
++    gettimeofday(&tv, NULL);
++    return tv.tv_sec * 1e6 + tv.tv_usec;
++#endif
++}
++
++/* ------------------------------------------------------------------------ */
++/* host bit writer for SPS / PPS / slice header                             */
++/* ------------------------------------------------------------------------ */
++
++typedef struct HBW {
++    uint8_t buf[256];
++    int bits;
++} HBW;
++
++static void hb_put(HBW *b, uint32_t v, int n)
++{
++    for (int i = n - 1; i >= 0; i--) {
++        int bit = (v >> i) & 1;
++        if (bit)
++            b->buf[b->bits >> 3] |= 0x80 >> (b->bits & 7);
++        b->bits++;
++    }
++}
++
++static void hb_ue(HBW *b, uint32_t v)
++{
++    uint32_t x = v + 1;
++    int len = 0;
++    while ((x >> len) > 1)
++        len++;
++    hb_put(b, 0, len);
++    hb_put(b, x, len + 1);
++}
++
++static void hb_se(HBW *b, int v) { hb_ue(b, v > 0 ? 2 * v - 1 : -2 * v); }
++
++static void hb_trailing(HBW *b)
++{
++    hb_put(b, 1, 1);
++    while (b->bits & 7)
++        hb_put(b, 0, 1);
++}
++
++/* NAL unit with start code and emulation prevention */
++static size_t write_nal(uint8_t *dst, int nal_ref_idc, int nal_type, const uint8_t *rbsp, size_t len)
++{
++    size_t o = 0;
++    int zeros = 0;
++    dst[o++] = 0; dst[o++] = 0; dst[o++] = 0; dst[o++] = 1;
++    dst[o++] = (uint8_t)((nal_ref_idc << 5) | nal_type);
++    for (size_t i = 0; i < len; i++) {
++        uint8_t c = rbsp[i];
++        if (zeros >= 2 && c <= 3) {
++            dst[o++] = 3;
++            zeros = 0;
++        }
++        dst[o++] = c;
++        zeros = c == 0 ? zeros + 1 : 0;
++    }
++    return o;
++}
++
++/* ------------------------------------------------------------------------ */
++/* level, SPS, PPS                                                          */
++/* ------------------------------------------------------------------------ */
++
++static const struct { int level, mbps, fs, br; } level_tab[] = {
++    { 10,     1485,     99,     64 }, { 11,     3000,    396,    192 },
++    { 12,     6000,    396,    384 }, { 13,    11880,    396,    768 },
++    { 20,    11880,    396,   2000 }, { 21,    19800,    792,   4000 },
++    { 22,    20250,   1620,   4000 }, { 30,    40500,   1620,  10000 },
++    { 31,   108000,   3600,  14000 }, { 32,   216000,   5120,  20000 },
++    { 40,   245760,   8192,  20000 }, { 41,   245760,   8192,  50000 },
++    { 42,   522240,   8704,  50000 }, { 50,   589824,  22080, 135000 },
++    { 51,   983040,  36864, 240000 }, { 52,  2073600,  36864, 240000 },
++    { 60,  4177920, 139264, 240000 }, { 61,  8355840, 139264, 480000 },
++    { 62, 16711680, 139264, 800000 },
++};
++
++static int pick_level(CUH264Enc *e)
++{
++    const CUH264EncConfig *c = &e->cfg;
++    double fps = c->fps_num > 0 && c->fps_den > 0 ? (double)c->fps_num / c->fps_den : 30.0;
++    double mbps = e->p.mbn * fps;
++    double kbps = (double)MAXI(c->maxrate, c->bitrate) / 1000.0;
++    if (e->profile_idc >= 100)
++        kbps /= 1.25;                   /* cpbBrVclFactor of High is 1250 */
++    for (size_t i = 0; i < sizeof(level_tab) / sizeof(level_tab[0]); i++) {
++        double side = sqrt(8.0 * level_tab[i].fs);
++        if (e->p.mbn <= level_tab[i].fs && mbps <= level_tab[i].mbps &&
++            kbps <= level_tab[i].br && e->p.mbw <= side && e->p.mbh <= side)
++            return level_tab[i].level;
++    }
++    return 62;
++}
++
++static void build_headers(CUH264Enc *e)
++{
++    const CUH264EncConfig *c = &e->cfg;
++    HBW b;
++    size_t o = 0;
++
++    /* SPS. The coding tools are always those of Constrained Baseline
++     * (CAVLC, no B slices, frame MBs only), which is a subset of Main and
++     * High. constraint flags as x264 writes them. */
++    int prof = e->profile_idc;
++    memset(&b, 0, sizeof(b));
++    hb_put(&b, prof, 8);
++    hb_put(&b, prof == 66, 1);          /* constraint_set0_flag */
++    hb_put(&b, prof <= 77, 1);          /* constraint_set1_flag */
++    hb_put(&b, 0, 1); hb_put(&b, 0, 1); hb_put(&b, 0, 1); hb_put(&b, 0, 1);
++    hb_put(&b, 0, 2);
++    hb_put(&b, e->level_idc, 8);
++    hb_ue(&b, 0);                       /* seq_parameter_set_id */
++    if (prof >= 100) {
++        hb_ue(&b, 1);                   /* chroma_format_idc: 4:2:0 */
++        hb_ue(&b, 0);                   /* bit_depth_luma_minus8 */
++        hb_ue(&b, 0);                   /* bit_depth_chroma_minus8 */
++        hb_put(&b, 0, 1);               /* qpprime_y_zero_transform_bypass_flag */
++        hb_put(&b, 0, 1);               /* seq_scaling_matrix_present_flag */
++    }
++    hb_ue(&b, 4);                       /* log2_max_frame_num_minus4 -> 8 bit */
++    hb_ue(&b, 2);                       /* pic_order_cnt_type 2: output order = decoding order */
++    hb_ue(&b, 1);                       /* max_num_ref_frames */
++    hb_put(&b, 0, 1);                   /* gaps_in_frame_num_value_allowed_flag */
++    hb_ue(&b, e->p.mbw - 1);
++    hb_ue(&b, e->p.mbh - 1);
++    hb_put(&b, 1, 1);                   /* frame_mbs_only_flag */
++    hb_put(&b, 1, 1);                   /* direct_8x8_inference_flag */
++    int crop_r = (e->p.w16 - c->width) / 2, crop_b = (e->p.h16 - c->height) / 2;
++    if (crop_r || crop_b) {
++        hb_put(&b, 1, 1);
++        hb_ue(&b, 0); hb_ue(&b, crop_r); hb_ue(&b, 0); hb_ue(&b, crop_b);
++    } else {
++        hb_put(&b, 0, 1);
++    }
++    hb_put(&b, 1, 1);                   /* vui_parameters_present_flag */
++    if (c->sar_num > 0 && c->sar_den > 0 && c->sar_num != c->sar_den) {
++        hb_put(&b, 1, 1);
++        hb_put(&b, 255, 8);             /* Extended_SAR */
++        hb_put(&b, c->sar_num, 16);
++        hb_put(&b, c->sar_den, 16);
++    } else {
++        hb_put(&b, 0, 1);
++    }
++    hb_put(&b, 0, 1);                   /* overscan_info_present_flag */
++    int colour = c->colour_primaries >= 0 || c->transfer >= 0 || c->matrix >= 0;
++    if (colour || c->full_range > 0) {
++        hb_put(&b, 1, 1);
++        hb_put(&b, 5, 3);               /* video_format: unspecified */
++        hb_put(&b, c->full_range > 0, 1);
++        hb_put(&b, colour, 1);
++        if (colour) {
++            hb_put(&b, c->colour_primaries >= 0 ? c->colour_primaries : 2, 8);
++            hb_put(&b, c->transfer >= 0 ? c->transfer : 2, 8);
++            hb_put(&b, c->matrix >= 0 ? c->matrix : 2, 8);
++        }
++    } else {
++        hb_put(&b, 0, 1);
++    }
++    hb_put(&b, 0, 1);                   /* chroma_loc_info_present_flag */
++    if (c->fps_num > 0 && c->fps_den > 0) {
++        hb_put(&b, 1, 1);
++        hb_put(&b, (uint32_t)c->fps_den, 32);
++        hb_put(&b, (uint32_t)c->fps_num * 2, 32);
++        hb_put(&b, 0, 1);               /* fixed_frame_rate_flag */
++    } else {
++        hb_put(&b, 0, 1);
++    }
++    hb_put(&b, 0, 1);                   /* nal_hrd_parameters_present_flag */
++    hb_put(&b, 0, 1);                   /* vcl_hrd_parameters_present_flag */
++    hb_put(&b, 0, 1);                   /* pic_struct_present_flag */
++    hb_put(&b, 1, 1);                   /* bitstream_restriction_flag */
++    hb_put(&b, 1, 1);                   /* motion_vectors_over_pic_boundaries_flag */
++    hb_ue(&b, 0);                       /* max_bytes_per_pic_denom */
++    hb_ue(&b, 0);                       /* max_bits_per_mb_denom */
++    hb_ue(&b, 15);                      /* log2_max_mv_length_horizontal */
++    hb_ue(&b, 15);                      /* log2_max_mv_length_vertical */
++    hb_ue(&b, 0);                       /* max_num_reorder_frames */
++    hb_ue(&b, 1);                       /* max_dec_frame_buffering */
++    hb_trailing(&b);
++    o += write_nal(e->headers + o, 3, 7, b.buf, b.bits >> 3);
++
++    /* PPS */
++    memset(&b, 0, sizeof(b));
++    hb_ue(&b, 0);                       /* pic_parameter_set_id */
++    hb_ue(&b, 0);                       /* seq_parameter_set_id */
++    hb_put(&b, 0, 1);                   /* entropy_coding_mode_flag: CAVLC */
++    hb_put(&b, 0, 1);                   /* bottom_field_pic_order_in_frame_present_flag */
++    hb_ue(&b, 0);                       /* num_slice_groups_minus1 */
++    hb_ue(&b, 0);                       /* num_ref_idx_l0_default_active_minus1 */
++    hb_ue(&b, 0);                       /* num_ref_idx_l1_default_active_minus1 */
++    hb_put(&b, 0, 1);                   /* weighted_pred_flag */
++    hb_put(&b, 0, 2);                   /* weighted_bipred_idc */
++    hb_se(&b, 0);                       /* pic_init_qp_minus26 */
++    hb_se(&b, 0);                       /* pic_init_qs_minus26 */
++    hb_se(&b, 0);                       /* chroma_qp_index_offset */
++    hb_put(&b, 1, 1);                   /* deblocking_filter_control_present_flag */
++    hb_put(&b, 0, 1);                   /* constrained_intra_pred_flag */
++    hb_put(&b, 0, 1);                   /* redundant_pic_cnt_present_flag */
++    hb_trailing(&b);
++    o += write_nal(e->headers + o, 3, 8, b.buf, b.bits >> 3);
++    e->headers_size = o;
++}
++
++static void build_slice_header(CUH264Enc *e, int idr, int qp)
++{
++    HBW b;
++    memset(&b, 0, sizeof(b));
++    int islice = e->p.slice_type == 2;
++    hb_ue(&b, 0);                       /* first_mb_in_slice */
++    hb_ue(&b, islice ? 7 : 5);          /* slice_type (all slices of the picture alike) */
++    hb_ue(&b, 0);                       /* pic_parameter_set_id */
++    hb_put(&b, e->frame_num & 255, 8);  /* frame_num */
++    if (idr)
++        hb_ue(&b, e->idr_count & 0xffff);  /* idr_pic_id */
++    if (!islice) {
++        hb_put(&b, 0, 1);               /* num_ref_idx_active_override_flag */
++        hb_put(&b, 0, 1);               /* ref_pic_list_modification_flag_l0 */
++    }
++    if (idr) {
++        hb_put(&b, 0, 1);               /* no_output_of_prior_pics_flag */
++        hb_put(&b, 0, 1);               /* long_term_reference_flag */
++    } else {
++        hb_put(&b, 0, 1);               /* adaptive_ref_pic_marking_mode_flag */
++    }
++    hb_se(&b, qp - 26);                 /* slice_qp_delta */
++    hb_ue(&b, e->cfg.deblock ? 0 : 1);  /* disable_deblocking_filter_idc */
++    if (e->cfg.deblock) {
++        hb_se(&b, 0);                   /* slice_alpha_c0_offset_div2 */
++        hb_se(&b, 0);                   /* slice_beta_offset_div2 */
++    }
++    memset(e->p.sh_words, 0, sizeof(e->p.sh_words));
++    for (int i = 0; i < (b.bits + 7) / 8; i++)
++        e->p.sh_words[i >> 2] |= (uint32_t)b.buf[i] << (24 - 8 * (i & 3));
++    e->p.sh_bits = b.bits;
++}
++
++/* ------------------------------------------------------------------------ */
++/* rate control                                                             */
++/* ------------------------------------------------------------------------ */
++
++static double qp2qstep(double qp) { return 0.625 * pow(2.0, qp / 6.0); }
++static double qstep2qp(double q) { return 6.0 * log2(q / 0.625); }
++
++static double fps_of(const CUH264EncConfig *c)
++{
++    return c->fps_num > 0 && c->fps_den > 0 ? (double)c->fps_num / c->fps_den : 25.0;
++}
++
++static void rc_init(CUH264Enc *e)
++{
++    RateControl *rc = &e->rc;
++    const CUH264EncConfig *c = &e->cfg;
++    memset(rc, 0, sizeof(*rc));
++    double fps = fps_of(c);
++    /* exponents and the I prior were measured on natural content (Big Buck
++     * Bunny, park_joy, ducks_take_off) with the cost metrics of this encoder */
++    rc->alpha[0] = 1.5;
++    rc->alpha[1] = 0.8;
++    rc->c[0] = 2.0;
++    rc->c[1] = 0.75;
++    if (c->rc_mode == CUH264_RC_ABR && c->bitrate > 0) {
++        rc->bits_per_frame = c->bitrate / fps;
++        double bpp = c->bitrate / (fps * c->width * c->height);
++        rc->qp_p = CLIP(24.0 - 6.0 * log2(bpp / 0.1), 16.0, 42.0);
++    } else {
++        rc->qp_p = c->qp;
++    }
++}
++
++/* largest frame the VBV buffer can take right now */
++static double vbv_room(CUH264Enc *e)
++{
++    const CUH264EncConfig *c = &e->cfg;
++    if (c->maxrate <= 0 || c->bufsize <= 0)
++        return 1e30;
++    return 0.9 * (c->bufsize - e->rc.vbv_fill) + c->maxrate / fps_of(c);
++}
++
++static double model_qp(const RateControl *rc, int k, double cost, double target)
++{
++    double qstep = pow(rc->c[k] * cost / target, 1.0 / rc->alpha[k]);
++    return qstep2qp(qstep);
++}
++
++static int rc_qp(CUH264Enc *e, int intra, double cost)
++{
++    RateControl *rc = &e->rc;
++    const CUH264EncConfig *c = &e->cfg;
++    if (c->rc_mode == CUH264_RC_CQP || c->bitrate <= 0) {
++        int qp = intra ? c->qp - c->ip_offset : c->qp;
++        return CLIP(qp, c->qp_min, c->qp_max);
++    }
++    double fps = fps_of(c);
++    double bpf = rc->bits_per_frame;
++    double room = vbv_room(e);
++    double qp;
++    cost = MAXI(cost, 1.0);
++    if (intra) {
++        /* I pictures: ip_offset below the P QP, but never more than ~5 frames
++         * worth of bits (first picture: no P history, use the model only) */
++        double maxbits = MINI(5.0 * bpf, 0.5 * room);
++        double qmin = model_qp(rc, 1, cost, maxbits);
++        qp = rc->frames == 0 ? model_qp(rc, 1, cost, 4.0 * bpf) : rc->qp_p - c->ip_offset;
++        qp = MAXI(qp, qmin);
++    } else {
++        double window = MAXI(1.5 * fps, 10.0);
++        double target = bpf + rc->budget / window;
++        target = CLIP(target, 0.3 * bpf, 3.0 * bpf);
++        target = MINI(target, MAXI(room, 0.1 * bpf));
++        if (rc->have[0]) {
++            /* damped: a good reference makes the next picture cheap, an
++             * aggressive controller then oscillates */
++            qp = model_qp(rc, 0, cost, target);
++            /* during the first second the start value may still be far off */
++            double down = rc->frames < fps ? 4.0 : 2.0;
++            qp = CLIP(qp, rc->qp_p - down, rc->qp_p + 3.0);
++        } else {
++            qp = rc->qp_p;
++        }
++        /* hard VBV limit: whatever the history, do not overflow */
++        qp = MAXI(qp, model_qp(rc, 0, cost, MAXI(room, 0.1 * bpf)));
++    }
++    int iq = (int)lrint(qp);
++    return CLIP(iq, c->qp_min, c->qp_max);
++}
++
++static void rc_update(CUH264Enc *e, int intra, int qp, double cost, int64_t bits)
++{
++    RateControl *rc = &e->rc;
++    const CUH264EncConfig *c = &e->cfg;
++    if ((c->rc_mode == CUH264_RC_CQP || c->bitrate <= 0) && !getenv("CUH264_RC_CALIB"))
++        return;
++    double fps = fps_of(c);
++    int k = intra ? 1 : 0;
++    if (cost > 0) {
++        double v = bits * pow(qp2qstep(qp), rc->alpha[k]) / cost;
++        enc_log(e, CUH264_LOG_DEBUG, "cuh264 rc: %c qp %d cost/mb %.0f bits/mb %.1f c %.1f\n",
++                intra ? 'I' : 'P', qp, cost / e->p.mbn, (double)bits / e->p.mbn, v);
++        rc->c[k] = rc->have[k] ? 0.7 * rc->c[k] + 0.3 * v : v;
++        rc->have[k]++;
++    }
++    if (!intra)
++        rc->qp_p = qp;
++    else if (!rc->have[0])
++        rc->qp_p = qp + c->ip_offset;
++    rc->budget += rc->bits_per_frame - (double)bits;
++    /* forget very old history so the encoder can recover from long deviations */
++    rc->budget = CLIP(rc->budget, -2.0 * fps * rc->bits_per_frame, 2.0 * fps * rc->bits_per_frame);
++    if (c->maxrate > 0 && c->bufsize > 0) {
++        rc->vbv_fill = MAXI(0.0, rc->vbv_fill + bits - c->maxrate / fps);
++        if (rc->vbv_fill > c->bufsize)
++            enc_log(e, CUH264_LOG_VERBOSE, "cuh264: VBV overflow (%.0f > %lld bits)\n", rc->vbv_fill,
++                    (long long)c->bufsize);
++    }
++    rc->frames++;
++}
++
++/* ------------------------------------------------------------------------ */
++/* setup                                                                    */
++/* ------------------------------------------------------------------------ */
++
++void cuh264enc_default_config(CUH264EncConfig *c)
++{
++    memset(c, 0, sizeof(*c));
++    c->fps_num = 25;
++    c->fps_den = 1;
++    c->gop_size = 250;
++    c->rc_mode = CUH264_RC_CQP;
++    c->qp = 26;
++    c->ip_offset = 3;
++    c->qp_min = 10;
++    c->qp_max = 51;
++    c->deblock = 1;
++    c->scenecut = 0;
++    c->skip_bias = 2;
++    c->repeat_headers = 1;
++    c->full_range = -1;
++    c->colour_primaries = c->transfer = c->matrix = -1;
++}
++
++static int dalloc(CUH264Enc *e, CUdeviceptr *p, size_t size)
++{
++    CK(e->cu->cuMemAlloc(p, size));
++    CK(e->cu->cuMemsetD8Async(*p, 0, size, e->stream));
++    return 0;
++}
++
++static int get_fn(CUH264Enc *e, CUfunction *f, const char *name)
++{
++    CUresult r = e->cu->cuModuleGetFunction(f, e->mod, name);
++    if (r != CUDA_SUCCESS)
++        return cu_check(e, r, name);
++    return 0;
++}
++
++int cuh264enc_create(CUH264Enc **penc, const CUH264EncConfig *cfg, CudaFunctions *cu,
++                     CUcontext ctx, CUstream stream, const char *ptx)
++{
++    CUH264Enc *e = calloc(1, sizeof(*e));
++    if (!e)
++        return -1;
++    *penc = e;
++    e->cu = cu;
++    e->ctx = ctx;
++    e->stream = stream;
++    e->cfg = *cfg;
++
++    if (cfg->width < 16 || cfg->height < 16 || (cfg->width & 1) || (cfg->height & 1)) {
++        enc_log(e, CUH264_LOG_ERROR, "cuh264: unsupported size %dx%d (must be even, >= 16)\n",
++                cfg->width, cfg->height);
++        return -1;
++    }
++    e->cfg.qp_min = CLIP(e->cfg.qp_min, 0, 51);
++    e->cfg.qp_max = CLIP(e->cfg.qp_max, e->cfg.qp_min, 51);
++    e->cfg.skip_bias = CLIP(e->cfg.skip_bias, 0, 4);
++
++    CK(cu->cuModuleLoadData(&e->mod, ptx));
++    {
++        CUdevice dev;
++        int sms = 0;
++        if (cu->cuCtxGetDevice(&dev) != CUDA_SUCCESS ||
++            cu->cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) != CUDA_SUCCESS || sms < 1)
++            sms = 1;
++        /* The deblocking wavefront is latency bound: its warps mostly wait,
++         * but hold registers that the concurrent entropy coding and the next
++         * picture's search could use. 8 resident rows per SM keep the
++         * wavefront busy (GT 1030: 24 rows, +2 % throughput over all 68). */
++        e->dbk_blocks = 8 * sms;
++    }
++    CK(cu->cuStreamCreate(&e->s_ent, CU_STREAM_NON_BLOCKING));
++    CK(cu->cuStreamCreate(&e->s_ref, CU_STREAM_NON_BLOCKING));
++    CK(cu->cuEventCreate(&e->ev_mb, CU_EVENT_DISABLE_TIMING));
++    CK(cu->cuEventCreate(&e->ev_ref, CU_EVENT_DISABLE_TIMING));
++#ifdef CUH264_TRACE
++    {
++        const char *te = getenv("CUH264_TRACE");
++        void *lib = te && atoi(te) > 0 ? dlopen("libcuda.so.1", RTLD_NOW) : NULL;
++        e->tr_elapsed = lib ? (CUresult (*)(float *, CUevent, CUevent))dlsym(lib, "cuEventElapsedTime") : NULL;
++        if (e->tr_elapsed) {
++            e->tr_on = 1;
++            for (int i = 0; i < 2; i++)
++                for (int j = 0; j < TR_NB; j++)
++                    CK(cu->cuEventCreate(&e->tr_ev[i][j], 0));
++        }
++    }
++#endif
++    if (get_fn(e, &e->k_load, "cuh264_load") < 0 ||
++        get_fn(e, &e->k_intra_cost, "cuh264_intra_cost") < 0 ||
++        get_fn(e, &e->k_me_l2, "cuh264_me_l2") < 0 ||
++        get_fn(e, &e->k_me_l1, "cuh264_me_l1") < 0 ||
++        get_fn(e, &e->k_me_l0, "cuh264_me_l0") < 0 ||
++        get_fn(e, &e->k_me_sub, "cuh264_me_sub") < 0 ||
++        get_fn(e, &e->k_mvpred, "cuh264_mvpred") < 0 ||
++        get_fn(e, &e->k_skipbias, "cuh264_skipbias") < 0 ||
++        get_fn(e, &e->k_inter_mb, "cuh264_inter_mb") < 0 ||
++        get_fn(e, &e->k_intra_rows, "cuh264_intra_rows") < 0 ||
++        get_fn(e, &e->k_cavlc, "cuh264_cavlc") < 0 ||
++        get_fn(e, &e->k_mark_coded, "cuh264_mark_coded") < 0 ||
++        get_fn(e, &e->k_scan_max, "cuh264_scan_max") < 0 ||
++        get_fn(e, &e->k_mb_header, "cuh264_mb_header") < 0 ||
++        get_fn(e, &e->k_scan_bits, "cuh264_scan_bits") < 0 ||
++        get_fn(e, &e->k_write, "cuh264_write") < 0 ||
++        get_fn(e, &e->k_deblock_rows, "cuh264_deblock_rows") < 0 ||
++        get_fn(e, &e->k_pad, "cuh264_pad") < 0 ||
++        get_fn(e, &e->k_hpel, "cuh264_hpel") < 0 ||
++        get_fn(e, &e->k_save_mv, "cuh264_save_mv") < 0)
++        return -1;
++
++    CUH264Params *p = &e->p;
++    p->width = cfg->width;
++    p->height = cfg->height;
++    p->mbw = (cfg->width + 15) / 16;
++    p->mbh = (cfg->height + 15) / 16;
++    p->mbn = p->mbw * p->mbh;
++    p->w16 = p->mbw * 16;
++    p->h16 = p->mbh * 16;
++    p->cur_pitch = ALIGN(p->w16, 64);
++    p->curc_pitch = ALIGN(p->w16 / 2, 64);
++    p->rec_pitch = ALIGN(p->w16 + 2 * CUH264_PADY, 64);
++    p->recc_pitch = ALIGN(p->w16 / 2 + 2 * CUH264_PADC, 64);
++    p->l1_w = p->w16 / 2; p->l1_h = p->h16 / 2; p->l1_pitch = ALIGN(p->l1_w, 64);
++    p->l2_w = p->w16 / 4; p->l2_h = p->h16 / 4; p->l2_pitch = ALIGN(p->l2_w, 64);
++    p->deblock = e->cfg.deblock;
++
++    size_t mbn = p->mbn;
++    size_t rec_size = (size_t)p->rec_pitch * (p->h16 + 2 * CUH264_PADY);
++    size_t recc_size = (size_t)p->recc_pitch * (p->h16 / 2 + 2 * CUH264_PADC);
++    e->rec_off = (size_t)CUH264_PADY * p->rec_pitch + CUH264_PADY;
++    e->recc_off = (size_t)CUH264_PADC * p->recc_pitch + CUH264_PADC;
++    p->out_words_cap = (int)(mbn * (CUH264_HDR_WORDS + CUH264_SLOTS * CUH264_SLOT_WORDS) + 64);
++
++    /* +256: kernels read whole aligned words, which may reach a few bytes
++     * past the last row of a plane */
++    const size_t slack = 256;
++    if (dalloc(e, &e->cur[0], (size_t)p->cur_pitch * p->h16 + slack) < 0 ||
++        dalloc(e, &e->cur[1], (size_t)p->curc_pitch * p->h16 / 2 + slack) < 0 ||
++        dalloc(e, &e->cur[2], (size_t)p->curc_pitch * p->h16 / 2 + slack) < 0)
++        return -1;
++    for (int i = 0; i < 2; i++) {
++        if (dalloc(e, &e->l1[i], (size_t)p->l1_pitch * p->l1_h + slack) < 0 ||
++            dalloc(e, &e->l2[i], (size_t)p->l2_pitch * p->l2_h + slack) < 0 ||
++            dalloc(e, &e->recbuf[i][0], rec_size) < 0 ||
++            dalloc(e, &e->recbuf[i][1], recc_size) < 0 ||
++            dalloc(e, &e->recbuf[i][2], recc_size) < 0)
++            return -1;
++    }
++    for (int i = 0; i < 3; i++)
++        if (dalloc(e, &e->hpel[i], rec_size) < 0)
++            return -1;
++    if (dalloc(e, &e->mbinfo, mbn * sizeof(CUH264MBInfo)) < 0 ||
++        dalloc(e, &e->coef, mbn * CUH264_SLOTS * 16 * 2) < 0 ||
++        dalloc(e, &e->mv_l2, mbn * 4) < 0 ||
++        dalloc(e, &e->mv_l1, mbn * 4) < 0 ||
++        dalloc(e, &e->mv_fp, mbn * 4) < 0 ||
++        dalloc(e, &e->mv_prev, mbn * 4) < 0 ||
++        dalloc(e, &e->me_cost, mbn * 4) < 0 ||
++        dalloc(e, &e->stats, CUH264_STAT_COUNT * 4) < 0 ||
++        dalloc(e, &e->qp_mb, mbn) < 0 ||
++        dalloc(e, &e->slot_bits, mbn * CUH264_SLOTS * CUH264_SLOT_WORDS * 4) < 0 ||
++        dalloc(e, &e->slot_len, mbn * CUH264_SLOTS * 2) < 0 ||
++        dalloc(e, &e->hdr_bits, (mbn + 1) * CUH264_HDR_WORDS * 4) < 0 ||
++        dalloc(e, &e->hdr_len, (mbn + 1) * 2) < 0 ||
++        dalloc(e, &e->part_off, mbn * CUH264_PARTS * 2) < 0 ||
++        dalloc(e, &e->mb_bits, (mbn + 1) * 4) < 0 ||
++        dalloc(e, &e->mb_off, (mbn + 1) * 4) < 0 ||
++        dalloc(e, &e->coded_idx, mbn * 4) < 0 ||
++        dalloc(e, &e->out_words, (size_t)p->out_words_cap * 4) < 0 ||
++        dalloc(e, &e->wf_sync, (size_t)(p->mbh + 1) * 4) < 0 ||
++        dalloc(e, &e->dbk_sync, (size_t)(2 * p->mbh + 1) * 4) < 0)
++        return -1;
++
++    p->cur_y = e->cur[0]; p->cur_u = e->cur[1]; p->cur_v = e->cur[2];
++    p->ref_hh = e->hpel[0] + e->rec_off;
++    p->ref_hv = e->hpel[1] + e->rec_off;
++    p->ref_hc = e->hpel[2] + e->rec_off;
++    p->mb = e->mbinfo; p->coef = e->coef;
++    p->mv_l2 = e->mv_l2; p->mv_l1 = e->mv_l1; p->mv_fp = e->mv_fp; p->mv_prev = e->mv_prev;
++    p->me_cost = e->me_cost; p->stats = e->stats; p->qp_mb = e->qp_mb;
++    p->slot_bits = e->slot_bits; p->slot_len = e->slot_len;
++    p->hdr_bits = e->hdr_bits; p->hdr_len = e->hdr_len; p->part_off = e->part_off;
++    p->mb_bits = e->mb_bits; p->mb_off = e->mb_off; p->coded_idx = e->coded_idx;
++    p->out_words = e->out_words;
++    p->wf_sync = e->wf_sync;
++
++    e->words_cap = (size_t)p->out_words_cap;
++    e->words = malloc(e->words_cap * 4);
++    e->out_cap = e->words_cap * 4 * 3 / 2 + 1024;
++    e->out = malloc(e->out_cap);
++    if (!e->words || !e->out)
++        return -1;
++
++    {
++        const char *pe = getenv("CUH264_PROFILE");
++        e->profile = pe && atoi(pe) > 0;
++    }
++    e->profile_idc = cfg->profile_idc == 77 || cfg->profile_idc == 100 ? cfg->profile_idc : 66;
++    e->level_idc = pick_level(e);
++    if (cfg->level_idc > 0) {
++        if (cfg->level_idc >= e->level_idc)
++            e->level_idc = cfg->level_idc;
++        else
++            enc_log(e, CUH264_LOG_WARNING, "cuh264: level %d.%d is too low for %dx%d at this "
++                    "frame/bit rate, using %d.%d\n", cfg->level_idc / 10, cfg->level_idc % 10,
++                    cfg->width, cfg->height, e->level_idc / 10, e->level_idc % 10);
++    }
++    build_headers(e);
++    rc_init(e);
++    CK(cu->cuStreamSynchronize(e->stream));
++
++    enc_log(e, CUH264_LOG_VERBOSE,
++            "cuh264: %dx%d (%dx%d MBs), level %d.%d, %s, gop %d, deblock %d\n",
++            cfg->width, cfg->height, p->mbw, p->mbh, e->level_idc / 10, e->level_idc % 10,
++            e->cfg.rc_mode == CUH264_RC_CQP ? "CQP" : "ABR", cfg->gop_size, cfg->deblock);
++    return 0;
++}
++
++int cuh264enc_headers(CUH264Enc *e, const uint8_t **data, size_t *size)
++{
++    *data = e->headers;
++    *size = e->headers_size;
++    return 0;
++}
++
++void cuh264enc_kernel_report(CUH264Enc *e, cuh264_getattr_fn getattr, cuh264_occupancy_fn occ)
++{
++    struct { const char *name; CUfunction f; int threads; } k[] = {
++        { "load", e->k_load, 256 }, { "intra_cost", e->k_intra_cost, 128 },
++        { "me_l2", e->k_me_l2, 128 }, { "me_l1", e->k_me_l1, 128 }, { "me_l0", e->k_me_l0, 128 },
++        { "me_sub", e->k_me_sub, 128 }, { "mvpred", e->k_mvpred, 128 }, { "skipbias", e->k_skipbias, 128 },
++        { "inter_mb", e->k_inter_mb, 128 }, { "intra_rows", e->k_intra_rows, 32 }, { "cavlc", e->k_cavlc, 128 },
++        { "mb_header", e->k_mb_header, 128 }, { "scan_bits", e->k_scan_bits, 1024 }, { "write", e->k_write, 128 },
++        { "deblock_rows", e->k_deblock_rows, 64 }, { "pad", e->k_pad, 64 }, { "hpel", e->k_hpel, 128 },
++    };
++    enc_log(e, CUH264_LOG_INFO, "%-14s %5s %6s %7s %8s %s\n", "kernel", "regs", "local", "shared", "threads", "blocks/SM");
++    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
++        int regs = -1, local = -1, shared = -1, blocks = -1;
++        getattr(&regs, 4 /* NUM_REGS */, k[i].f);
++        getattr(&local, 3 /* LOCAL_SIZE_BYTES */, k[i].f);
++        getattr(&shared, 1 /* SHARED_SIZE_BYTES */, k[i].f);
++        if (occ)
++            occ(&blocks, k[i].f, k[i].threads, 0);
++        enc_log(e, CUH264_LOG_INFO, "%-14s %5d %6d %7d %8d %d (%d threads)\n", k[i].name, regs, local, shared,
++                k[i].threads, blocks, blocks * k[i].threads);
++    }
++}
++
++int cuh264enc_level(const CUH264Enc *e)
++{
++    return e->level_idc;
++}
++
++int cuh264enc_profile(const CUH264Enc *e)
++{
++    return e->profile_idc;
++}
++
++double cuh264enc_last_frame_us(const CUH264Enc *e)
++{
++    return e->last_us;
++}
++
++void cuh264enc_destroy(CUH264Enc **penc)
++{
++    CUH264Enc *e = *penc;
++    if (!e)
++        return;
++    CudaFunctions *cu = e->cu;
++    if (e->stream)
++        cu->cuStreamSynchronize(e->stream);
++    if (e->s_ent)
++        cu->cuStreamSynchronize(e->s_ent);
++    if (e->s_ref)
++        cu->cuStreamSynchronize(e->s_ref);
++#ifdef CUH264_TRACE
++    if (e->tr_on && e->tr_n) {
++        enc_log(e, CUH264_LOG_INFO, "cuh264 GPU timeline of %d P pictures (ms after start, average):\n", e->tr_n);
++        for (int i = 1; i < TR_NB; i++)
++            enc_log(e, CUH264_LOG_INFO, "  %-18s %7.3f\n", tr_names[i], e->tr_sum[i] / e->tr_n);
++        enc_log(e, CUH264_LOG_INFO, "  %-18s %7.3f\n", "next start (S)", e->tr_period / e->tr_n);
++    }
++#endif
++    if (e->profile && e->frame_count) {
++        double tot = 0;
++        for (int i = 0; i < PS_NB; i++)
++            tot += e->prof[i];
++        enc_log(e, CUH264_LOG_INFO, "cuh264 profile (%d I, %d P frames), average per frame:\n",
++                e->prof_frames[1], e->prof_frames[0]);
++        for (int i = 0; i < PS_NB; i++)
++            enc_log(e, CUH264_LOG_INFO, "  %-16s %8.3f ms  %5.1f%%\n", prof_names[i],
++                    e->prof[i] / e->frame_count / 1e3, tot > 0 ? 100.0 * e->prof[i] / tot : 0.0);
++        enc_log(e, CUH264_LOG_INFO, "  %-16s %8.3f ms\n", "total", tot / e->frame_count / 1e3);
++    }
++    CUdeviceptr *ptrs[] = {
++        &e->cur[0], &e->cur[1], &e->cur[2], &e->l1[0], &e->l1[1], &e->l2[0], &e->l2[1],
++        &e->recbuf[0][0], &e->recbuf[0][1], &e->recbuf[0][2],
++        &e->recbuf[1][0], &e->recbuf[1][1], &e->recbuf[1][2],
++        &e->hpel[0], &e->hpel[1], &e->hpel[2],
++        &e->mbinfo, &e->coef, &e->mv_l2, &e->mv_l1, &e->mv_fp, &e->mv_prev, &e->me_cost,
++        &e->stats, &e->qp_mb, &e->slot_bits, &e->slot_len, &e->hdr_bits, &e->hdr_len,
++        &e->part_off, &e->mb_bits, &e->mb_off, &e->coded_idx, &e->out_words, &e->wf_sync, &e->dbk_sync,
++        &e->stage[0], &e->stage[1], &e->stage[2],
++    };
++    for (size_t i = 0; i < sizeof(ptrs) / sizeof(ptrs[0]); i++)
++        if (*ptrs[i])
++            cu->cuMemFree(*ptrs[i]);
++    if (e->ev_mb)
++        cu->cuEventDestroy(e->ev_mb);
++    if (e->ev_ref)
++        cu->cuEventDestroy(e->ev_ref);
++    if (e->s_ent)
++        cu->cuStreamDestroy(e->s_ent);
++    if (e->s_ref)
++        cu->cuStreamDestroy(e->s_ref);
++    if (e->mod)
++        cu->cuModuleUnload(e->mod);
++    free(e->words);
++    free(e->out);
++    free(e);
++    *penc = NULL;
++}
++
++/* ------------------------------------------------------------------------ */
++/* per picture                                                              */
++/* ------------------------------------------------------------------------ */
++
++static int launch_on(CUH264Enc *e, CUstream st, CUfunction f, unsigned gx, unsigned gy, unsigned bx, void **args)
++{
++    if (!gx || !gy)
++        return 0;
++    CK(e->cu->cuLaunchKernel(f, gx, gy, 1, bx, 1, 1, 0, st, args, NULL));
++    return 0;
++}
++
++static int launch(CUH264Enc *e, CUfunction f, unsigned gx, unsigned gy, unsigned bx, void **args)
++{
++    return launch_on(e, e->stream, f, gx, gy, bx, args);
++}
++
++/* make S wait until the reference of the previous picture is complete */
++static int wait_ref(CUH264Enc *e)
++{
++    if (e->ref_pending) {
++        CK(e->cu->cuStreamWaitEvent(e->stream, e->ev_ref, 0));
++        e->ref_pending = 0;
++    }
++    return 0;
++}
++
++static int upload_plane(CUH264Enc *e, int idx, const uint8_t *src, int pitch, int width, int height,
++                        CUdeviceptr *dst)
++{
++    size_t need = (size_t)width * height;
++    if (e->stage_size[idx] < need) {
++        if (e->stage[idx])
++            e->cu->cuMemFree(e->stage[idx]);
++        e->stage[idx] = 0;
++        CK(e->cu->cuMemAlloc(&e->stage[idx], need));
++        e->stage_size[idx] = need;
++    }
++    CUDA_MEMCPY2D cp = { 0 };
++    cp.srcMemoryType = CU_MEMORYTYPE_HOST;
++    cp.srcHost = src;
++    cp.srcPitch = pitch;
++    cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
++    cp.dstDevice = e->stage[idx];
++    cp.dstPitch = width;
++    cp.WidthInBytes = width;
++    cp.Height = height;
++    CK(e->cu->cuMemcpy2DAsync(&cp, e->stream));
++    *dst = e->stage[idx];
++    return 0;
++}
++
++static void set_buffers(CUH264Enc *e)
++{
++    CUH264Params *p = &e->p;
++    int c = e->cur_rec, r = !e->cur_rec;
++    p->rec_y = e->recbuf[c][0] + e->rec_off;
++    p->rec_u = e->recbuf[c][1] + e->recc_off;
++    p->rec_v = e->recbuf[c][2] + e->recc_off;
++    p->ref_y = e->recbuf[r][0] + e->rec_off;
++    p->ref_u = e->recbuf[r][1] + e->recc_off;
++    p->ref_v = e->recbuf[r][2] + e->recc_off;
++    p->l1_cur = e->l1[e->cur_low];
++    p->l1_prev = e->l1[!e->cur_low];
++    p->l2_cur = e->l2[e->cur_low];
++    p->l2_prev = e->l2[!e->cur_low];
++}
++
++int cuh264enc_encode(CUH264Enc *e, const CUH264EncFrame *f, CUH264EncPacket *pkt)
++{
++    CudaFunctions *cu = e->cu;
++    CUH264Params *p = &e->p;
++    unsigned mbn = (unsigned)p->mbn;
++    void *args1[] = { p };
++    double t0 = now_us();
++
++    memset(pkt, 0, sizeof(*pkt));
++    set_buffers(e);
++    prof_mark(e, -1);
++    TR(e, TR_START, e->stream);
++
++    /* input */
++    CUdeviceptr sy, su, sv = 0;
++    int pitch_y = f->linesize[0], pitch_c = f->linesize[1];
++    int nv12 = f->format == CUH264_FMT_NV12;
++    int cw = (p->width + 1) / 2, ch = (p->height + 1) / 2;
++    if (f->on_device) {
++        sy = (CUdeviceptr)(uintptr_t)f->data[0];
++        su = (CUdeviceptr)(uintptr_t)f->data[1];
++        sv = nv12 ? 0 : (CUdeviceptr)(uintptr_t)f->data[2];
++    } else {
++        if (upload_plane(e, 0, f->data[0], f->linesize[0], p->width, p->height, &sy) < 0)
++            return -1;
++        if (nv12) {
++            if (upload_plane(e, 1, f->data[1], f->linesize[1], 2 * cw, ch, &su) < 0)
++                return -1;
++            pitch_c = 2 * cw;
++        } else {
++            if (upload_plane(e, 1, f->data[1], f->linesize[1], cw, ch, &su) < 0 ||
++                upload_plane(e, 2, f->data[2], f->linesize[2], cw, ch, &sv) < 0)
++                return -1;
++            pitch_c = cw;
++        }
++        pitch_y = p->width;
++    }
++    {
++        /* word access when the planes allow it (always for decoder frames) */
++        int aligned = ((sy | su | sv | (CUdeviceptr)pitch_y | (CUdeviceptr)pitch_c) & 3) == 0;
++        void *a[] = { p, &sy, &su, &sv, &pitch_y, &pitch_c, &nv12, &aligned };
++        if (launch(e, e->k_load, (mbn + 3) / 4, 1, 256, a) < 0)
++            return -1;
++    }
++    prof_mark(e, PS_LOAD);
++    TR(e, TR_LOAD, e->stream);
++
++    int idr = e->frame_count == 0 || f->force_idr ||
++              (e->cfg.gop_size > 0 && e->frames_since_idr >= e->cfg.gop_size);
++
++    /* the motion search needs a lambda before the QP is known: use the last one */
++    static const int lambda_tab[52] = {
++        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4,
++        4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 23, 25, 29, 32, 36, 40, 45, 51, 57, 64, 72, 81,
++    };
++    int qp_guess = CLIP((int)lrint(e->rc.qp_p), 0, 51);
++    p->lambda = lambda_tab[qp_guess];
++    p->first_p = e->frames_since_idr == 0;
++
++    CK(cu->cuMemsetD8Async(e->stats, 0, CUH264_STAT_COUNT * 4, e->stream));
++    /* intra complexity: needed for I picture rate control and scene cuts */
++    if (idr || e->cfg.scenecut > 0) {
++        if (launch(e, e->k_intra_cost, (mbn + 3) / 4, 1, 128, args1) < 0)
++            return -1;
++    }
++    prof_mark(e, PS_INTRACOST);
++    TR(e, TR_INTRA, e->stream);
++    if (!idr) {
++        if (launch(e, e->k_me_l2, mbn, 1, 128, args1) < 0)
++            return -1;
++        prof_mark(e, PS_ME_L2);
++        TR(e, TR_L2, e->stream);
++        if (launch(e, e->k_me_l1, (mbn + 3) / 4, 1, 128, args1) < 0)
++            return -1;
++        prof_mark(e, PS_ME_L1);
++        TR(e, TR_L1, e->stream);
++        /* everything above only used source pictures; from here on the
++         * reconstructed reference (finished on stream R) is needed */
++        if (wait_ref(e) < 0)
++            return -1;
++        TR(e, TR_L0_GO, e->stream);
++        if (launch(e, e->k_me_l0, (mbn + 3) / 4, 1, 128, args1) < 0)
++            return -1;
++        prof_mark(e, PS_ME_L0);
++        TR(e, TR_L0, e->stream);
++        if (launch(e, e->k_me_sub, (mbn + 3) / 4, 1, 128, args1) < 0)
++            return -1;
++        prof_mark(e, PS_ME_SUB);
++        TR(e, TR_SUB, e->stream);
++    }
++    uint32_t st[CUH264_STAT_COUNT];
++    CK(cu->cuMemcpyDtoHAsync(st, e->stats, sizeof(st), e->stream));
++    CK(cu->cuStreamSynchronize(e->stream));
++    prof_mark(e, PS_RC);
++    double intra_cost = st[CUH264_STAT_INTRA];
++    double inter_cost = st[CUH264_STAT_COST];
++
++    /* Scene cut: P pictures have no intra macroblocks, so code the picture
++     * as I. Not as IDR: that would add a keyframe and break the fixed GOP /
++     * segment structure HLS relies on. */
++    int intra = idr;
++    if (!idr && e->cfg.scenecut > 0 && intra_cost > 0) {
++        /* A cut makes motion compensation about as expensive as intra coding.
++         * Difficult content (water, foliage) has a high ratio all the time, so
++         * also require a clear jump over the running average.
++         * scenecut 40: ratio > 0.75 and > average + 0.15 */
++        double ratio = inter_cost / intra_cost;
++        double sc = e->cfg.scenecut;
++        double avg = e->frames_since_intra > 1 ? e->sc_ratio : ratio;
++        if (e->frames_since_intra >= 2 && ratio > 1.0 - sc / 160.0 && ratio > avg + 6.0 / sc) {
++            enc_log(e, CUH264_LOG_DEBUG, "cuh264: scene cut at frame %d (inter/intra %.2f, average %.2f)\n",
++                    e->frame_count, ratio, avg);
++            intra = 1;
++        } else {
++            e->sc_ratio = e->frames_since_intra > 1 ? 0.7 * e->sc_ratio + 0.3 * ratio : ratio;
++        }
++    }
++
++    double cost = intra ? intra_cost : inter_cost;
++    int qp = rc_qp(e, intra, cost);
++    p->qp = qp;
++    p->lambda = lambda_tab[qp];
++    p->slice_type = intra ? 2 : 0;
++    p->aq = 0;
++    if (idr) {
++        e->frame_num = 0;
++        e->frames_since_idr = 0;
++    }
++    build_slice_header(e, idr, qp);
++
++    if (wait_ref(e) < 0)
++        return -1;
++    if (intra) {
++        CK(cu->cuMemsetD8Async(e->wf_sync, 0, (size_t)(p->mbh + 1) * 4, e->stream));
++        if (launch(e, e->k_intra_rows, (unsigned)p->mbh, 1, 32, args1) < 0)
++            return -1;
++        prof_mark(e, PS_MB);
++    } else {
++        TR(e, TR_MB_GO, e->stream);
++        p->mvp_pass = 0;
++        if (launch(e, e->k_mvpred, (mbn + 127) / 128, 1, 128, args1) < 0)
++            return -1;
++        for (int i = 0; i < e->cfg.skip_bias; i++) {
++            p->mvp_pass = i + 1; /* parameters are copied at launch */
++            if (launch(e, e->k_skipbias, (mbn + 7) / 8, 1, 128, args1) < 0 ||
++                launch(e, e->k_mvpred, (mbn + 127) / 128, 1, 128, args1) < 0)
++                return -1;
++        }
++        prof_mark(e, PS_MODE);
++        TR(e, TR_MODE, e->stream);
++        if (launch(e, e->k_inter_mb, (mbn + 3) / 4, 1, 128, args1) < 0)
++            return -1;
++        prof_mark(e, PS_MB);
++        TR(e, TR_MB, e->stream);
++    }
++
++    /* fork: entropy coding (E) and reference preparation (R) both only
++     * depend on the macroblock coding */
++    CK(cu->cuEventRecord(e->ev_mb, e->stream));
++    CK(cu->cuStreamWaitEvent(e->s_ent, e->ev_mb, 0));
++    CK(cu->cuStreamWaitEvent(e->s_ref, e->ev_mb, 0));
++
++    /* reference for the next picture on R; the next picture's source
++     * pyramid search on S runs concurrently, its full-pel search waits.
++     * Submitted before the entropy coding: the statistics download below
++     * goes to pageable memory and blocks the host until E is done, R must
++     * already be running by then. E and R only read the MB data. */
++    {
++        CUH264Params pr = *p;
++        void *argsr[] = { &pr };
++        CUstream sr = e->s_ref;
++        pr.wf_sync = e->dbk_sync;
++        TR(e, TR_DBK_GO, sr);
++        if (e->cfg.deblock) {
++            CK(cu->cuMemsetD8Async(e->dbk_sync, 0, (size_t)(2 * p->mbh + 1) * 4, sr));
++            if (launch_on(e, sr, e->k_deblock_rows, (unsigned)(p->mbh < e->dbk_blocks ? p->mbh : e->dbk_blocks), 1, 64,
++                          argsr) < 0)
++                return -1;
++        }
++        prof_mark(e, PS_DEBLOCK);
++        TR(e, TR_DBK, sr);
++        if (launch_on(e, sr, e->k_pad, 3, (unsigned)(p->h16 + 2 * CUH264_PADY + 3) / 4, 64, argsr) < 0)
++            return -1;
++        TR(e, TR_PAD, sr);
++        if (launch_on(e, sr, e->k_hpel, (unsigned)(p->w16 + 2 * CUH264_PADY + 127) / 128,
++                      (unsigned)(p->h16 + 2 * CUH264_PADY + 31) / 32, 128, argsr) < 0)
++            return -1;
++        TR(e, TR_HPEL, sr);
++        CK(cu->cuEventRecord(e->ev_ref, sr));
++        e->ref_pending = 1;
++    }
++
++    /* entropy coding on E */
++    {
++        int n = (int)mbn;
++        CUdeviceptr ci = e->coded_idx;
++        void *a[] = { &ci, &n };
++        CUstream se = e->s_ent;
++        if (launch_on(e, se, e->k_cavlc, (mbn * CUH264_SLOTS + 127) / 128, 1, 128, args1) < 0)
++            return -1;
++        TR(e, TR_E1, se);
++        if (launch_on(e, se, e->k_mark_coded, (mbn + 255) / 256, 1, 256, args1) < 0)
++            return -1;
++        TR(e, TR_E2, se);
++        if (launch_on(e, se, e->k_scan_max, 1, 1, 1024, a) < 0)
++            return -1;
++        TR(e, TR_E3, se);
++        if (launch_on(e, se, e->k_mb_header, (mbn + 1 + 127) / 128, 1, 128, args1) < 0)
++            return -1;
++        TR(e, TR_E4, se);
++        if (launch_on(e, se, e->k_scan_bits, 1, 1, 1024, args1) < 0)
++            return -1;
++        TR(e, TR_E5, se);
++        if (launch_on(e, se, e->k_write, ((mbn + 1) * CUH264_PARTS + 127) / 128, 1, 128, args1) < 0)
++            return -1;
++        TR(e, TR_E6, se);
++        if (
++            /* mv_prev is read by the next picture's L1 search before it waits for R */
++            launch_on(e, se, e->k_save_mv, (mbn + 255) / 256, 1, 256, args1) < 0)
++            return -1;
++    }
++    TR(e, TR_ENT, e->s_ent);
++    CK(cu->cuMemcpyDtoHAsync(st, e->stats, sizeof(st), e->s_ent));
++    prof_mark(e, PS_ENTROPY);
++
++    prof_mark(e, PS_REF);
++    CK(cu->cuStreamSynchronize(e->s_ent));
++    if (st[CUH264_STAT_ERROR]) {
++        enc_log(e, CUH264_LOG_ERROR, "cuh264: bitstream buffer overflow (flags %u)\n", st[CUH264_STAT_ERROR]);
++        return -1;
++    }
++    uint32_t bits = st[CUH264_STAT_BITS];
++    size_t nwords = (bits + 31) / 32;
++    if (nwords > e->words_cap)
++        return -1;
++    CK(cu->cuMemcpyDtoHAsync(e->words, e->out_words, nwords * 4, e->s_ent));
++    CK(cu->cuStreamSynchronize(e->s_ent));
++
++    /* big endian words -> bytes, NAL framing with emulation prevention */
++    size_t nbytes = (bits + 7) / 8;
++    uint8_t *rbsp = (uint8_t *)e->words;
++    for (size_t i = 0; i < nwords; i++) {
++        uint32_t w = e->words[i];
++        rbsp[4 * i + 0] = (uint8_t)(w >> 24);
++        rbsp[4 * i + 1] = (uint8_t)(w >> 16);
++        rbsp[4 * i + 2] = (uint8_t)(w >> 8);
++        rbsp[4 * i + 3] = (uint8_t)w;
++    }
++    size_t need = nbytes * 3 / 2 + e->headers_size + 64;
++    if (need > e->out_cap) {
++        uint8_t *n = realloc(e->out, need);
++        if (!n)
++            return -1;
++        e->out = n;
++        e->out_cap = need;
++    }
++    size_t o = 0;
++    if (idr && (e->cfg.repeat_headers || e->frame_count == 0)) {
++        memcpy(e->out, e->headers, e->headers_size);
++        o = e->headers_size;
++    }
++    o += write_nal(e->out + o, idr ? 3 : 2, idr ? 5 : 1, rbsp, nbytes);
++
++    pkt->data = e->out;
++    pkt->size = o;
++    pkt->keyframe = idr;
++    pkt->pict_type = intra ? 'I' : 'P';
++    pkt->qp = qp;
++    pkt->skipped_mbs = st[CUH264_STAT_SKIP];
++    pkt->bits = (int64_t)o * 8;
++
++    prof_mark(e, PS_OUT);
++    e->prof_frames[intra]++;
++#ifdef CUH264_TRACE
++    if (e->tr_on) {
++        /* the previous picture: its reference was waited for by this one */
++        int pv = e->tr_cur ^ 1;
++        if (e->frame_count > 0 && e->tr_p[pv] && !intra) {
++            float ms;
++            for (int i = 1; i < TR_NB; i++)
++                if (e->tr_elapsed(&ms, e->tr_ev[pv][TR_START], e->tr_ev[pv][i]) == CUDA_SUCCESS)
++                    e->tr_sum[i] += ms;
++            if (e->tr_elapsed(&ms, e->tr_ev[pv][TR_START], e->tr_ev[e->tr_cur][TR_START]) == CUDA_SUCCESS)
++                e->tr_period += ms;
++            e->tr_n++;
++        }
++        e->tr_p[e->tr_cur] = !intra;
++        e->tr_cur = pv;
++    }
++#endif
++    rc_update(e, intra, qp, cost, (int64_t)o * 8);
++    e->frames_since_intra = intra ? 1 : e->frames_since_intra + 1;
++    if (idr)
++        e->idr_count++;
++    e->frame_count++;
++    e->frames_since_idr++;
++    e->frame_num = (e->frame_num + 1) & 255;
++    e->cur_rec = !e->cur_rec;
++    e->cur_low = !e->cur_low;
++    e->last_us = now_us() - t0;
++    return 0;
++}
++
++int cuh264enc_get_recon(CUH264Enc *e, uint8_t *y, uint8_t *u, uint8_t *v)
++{
++    /* after encode() the last reconstruction is the reference buffer */
++    int r = !e->cur_rec;
++    CK(e->cu->cuStreamSynchronize(e->s_ref));
++    CUH264Params *p = &e->p;
++    CUDA_MEMCPY2D cp = { 0 };
++    cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
++    cp.dstMemoryType = CU_MEMORYTYPE_HOST;
++    cp.srcDevice = e->recbuf[r][0] + e->rec_off;
++    cp.srcPitch = p->rec_pitch;
++    cp.dstHost = y;
++    cp.dstPitch = p->width;
++    cp.WidthInBytes = p->width;
++    cp.Height = p->height;
++    CK(e->cu->cuMemcpy2DAsync(&cp, e->s_ref));
++    for (int i = 0; i < 2; i++) {
++        cp.srcDevice = e->recbuf[r][1 + i] + e->recc_off;
++        cp.srcPitch = p->recc_pitch;
++        cp.dstHost = i ? v : u;
++        cp.dstPitch = p->width / 2;
++        cp.WidthInBytes = p->width / 2;
++        cp.Height = p->height / 2;
++        CK(e->cu->cuMemcpy2DAsync(&cp, e->s_ref));
++    }
++    CK(e->cu->cuStreamSynchronize(e->s_ref));
++    return 0;
++}
+diff --git FFmpeg.orig/libavcodec/cuh264/cuh264enc.h FFmpeg/libavcodec/cuh264/cuh264enc.h
+new file mode 100644
+--- /dev/null
++++ FFmpeg/libavcodec/cuh264/cuh264enc.h
+@@ -0,0 +1,141 @@
++/*
++ * cuh264 - H.264 encoder running entirely on CUDA cores (no NVENC needed)
++ *
++ * Public interface of the encoder core. The core is independent of
++ * libavcodec so it can be tested standalone; libavcodec/cuh264enc_ff.c
++ * wraps it as the FFmpeg encoder "h264_cuda".
++ *
++ * All CUDA driver calls go through the CudaFunctions table of FFmpeg's
++ * nv-codec-headers (ffnvcodec/dynlink_loader.h). Only functions that are
++ * present in that table are used, so the encoder works with the CUDA
++ * context of FFmpeg's hwcontext and needs no CUDA SDK at build time.
++ *
++ * The caller must make the CUDA context current (cuCtxPushCurrent) around
++ * every call into this API.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef CUH264ENC_H
++#define CUH264ENC_H
++
++#include <stdarg.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef HAVE_AV_CONFIG_H
++/* built inside FFmpeg: use FFmpeg's wrapper around nv-codec-headers */
++#include "compat/cuda/dynlink_loader.h"
++#else
++#include <ffnvcodec/dynlink_loader.h>
++#endif
++
++#define CUH264_LOG_ERROR   16
++#define CUH264_LOG_WARNING 24
++#define CUH264_LOG_INFO    32
++#define CUH264_LOG_VERBOSE 40
++#define CUH264_LOG_DEBUG   48
++
++enum CUH264RCMode {
++    CUH264_RC_CQP = 0,   /* constant QP */
++    CUH264_RC_ABR = 1,   /* average bitrate, optional VBV (maxrate/bufsize) */
++};
++
++enum CUH264PixFmt {
++    CUH264_FMT_NV12    = 0,
++    CUH264_FMT_YUV420P = 1,
++};
++
++typedef struct CUH264EncConfig {
++    int width, height;          /* visible size, must be even */
++    int fps_num, fps_den;       /* frame rate (rate control, VUI timing) */
++    int sar_num, sar_den;       /* sample aspect ratio, 0 = unspecified */
++    int gop_size;               /* max distance between IDR pictures, <= 0: only the first */
++    int rc_mode;                /* CUH264_RC_* */
++    int qp;                     /* CQP: QP of P pictures */
++    int ip_offset;              /* QP(I) = QP(P) - ip_offset */
++    int64_t bitrate;            /* bit/s, ABR */
++    int64_t maxrate;            /* bit/s, 0 = no VBV */
++    int64_t bufsize;            /* bits, 0 = no VBV */
++    int qp_min, qp_max;
++    int level_idc;              /* 0 = automatic, else minimum level (raised if too low) */
++    int profile_idc;            /* 66 (constrained baseline), 77 (main) or 100 (high). The
++                                 * stream only uses baseline tools, so it conforms to all three;
++                                 * this only selects what is signalled. 0 = 66 */
++    int deblock;                /* in-loop deblocking filter */
++    int scenecut;               /* 0 = off, else threshold in percent: a scene cut is coded as
++                                 * non-IDR I picture (keeps the GOP / HLS segments intact) */
++    int skip_bias;              /* iterations of P_Skip biasing (0..4) */
++    int repeat_headers;         /* SPS/PPS in front of every IDR */
++    /* VUI signalling, values from ISO/IEC 23091-2, -1 = not written */
++    int full_range;
++    int colour_primaries, transfer, matrix;
++    void (*log)(void *opaque, int level, const char *fmt, va_list vl);
++    void *log_opaque;
++} CUH264EncConfig;
++
++typedef struct CUH264EncFrame {
++    int format;                 /* CUH264_FMT_* */
++    int on_device;              /* data[] are CUdeviceptr (cast) instead of host memory */
++    const uint8_t *data[3];
++    int linesize[3];
++    int force_idr;
++} CUH264EncFrame;
++
++typedef struct CUH264EncPacket {
++    const uint8_t *data;        /* Annex B, valid until the next encode call */
++    size_t size;
++    int keyframe;               /* IDR */
++    int pict_type;              /* 'I' (IDR or scene cut) or 'P' */
++    int qp;
++    int skipped_mbs;
++    int64_t bits;
++} CUH264EncPacket;
++
++typedef struct CUH264Enc CUH264Enc;
++
++void cuh264enc_default_config(CUH264EncConfig *cfg);
++
++/* ptx: NUL terminated PTX text of cuh264_kernels.cu */
++int cuh264enc_create(CUH264Enc **enc, const CUH264EncConfig *cfg, CudaFunctions *cu,
++                     CUcontext ctx, CUstream stream, const char *ptx);
++
++/* SPS + PPS in Annex B format (for extradata / global headers) */
++int cuh264enc_headers(CUH264Enc *enc, const uint8_t **data, size_t *size);
++
++int cuh264enc_encode(CUH264Enc *enc, const CUH264EncFrame *frame, CUH264EncPacket *pkt);
++
++/* debugging: copy the last reconstructed picture (visible area, yuv420p) */
++int cuh264enc_get_recon(CUH264Enc *enc, uint8_t *y, uint8_t *u, uint8_t *v);
++
++/* level_idc / profile_idc written to the SPS */
++int cuh264enc_level(const CUH264Enc *enc);
++int cuh264enc_profile(const CUH264Enc *enc);
++
++/* debugging: report registers / local memory / occupancy of every kernel.
++ * getattr = cuFuncGetAttribute, occ = cuOccupancyMaxActiveBlocksPerMultiprocessor
++ * (not part of ffnvcodec's function table, the caller resolves them). */
++typedef CUresult (*cuh264_getattr_fn)(int *, int, CUfunction);
++typedef CUresult (*cuh264_occupancy_fn)(int *, CUfunction, int, size_t);
++void cuh264enc_kernel_report(CUH264Enc *enc, cuh264_getattr_fn getattr, cuh264_occupancy_fn occ);
++
++/* timing of the last frame in microseconds (GPU wall clock) */
++double cuh264enc_last_frame_us(const CUH264Enc *enc);
++
++void cuh264enc_destroy(CUH264Enc **enc);
++
++#endif /* CUH264ENC_H */
+diff --git FFmpeg.orig/libavcodec/h264_cudaenc.c FFmpeg/libavcodec/h264_cudaenc.c
+new file mode 100644
+--- /dev/null
++++ FFmpeg/libavcodec/h264_cudaenc.c
+@@ -0,0 +1,341 @@
++/*
++ * H.264 encoder running on CUDA cores ("h264_cuda")
++ *
++ * For NVIDIA GPUs without (usable) NVENC, e.g. GeForce GT 1030 (GP108).
++ * Motion estimation, intra prediction, transform, quantisation,
++ * reconstruction, deblocking and CAVLC entropy coding all run as CUDA
++ * kernels (see cuh264/). Frames in AV_PIX_FMT_CUDA (from NVDEC, scale_cuda,
++ * tonemap_cuda, ...) are encoded without ever leaving the GPU.
++ *
++ * Output: H.264 Constrained Baseline profile, CAVLC, no B-frames.
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "config.h"
++
++#include "libavutil/hwcontext.h"
++#include "libavutil/hwcontext_cuda_internal.h"
++#include "libavutil/cuda_check.h"
++#include "libavutil/log.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++#if CONFIG_SHADER_COMPRESSION
++#include "libavutil/zlib_utils.h"
++#endif
++
++#include "avcodec.h"
++#include "codec_internal.h"
++#include "encode.h"
++#include "hwconfig.h"
++#include "cuh264/cuh264enc.h"
++
++extern const unsigned char ff_cuh264_kernels_ptx_data[];
++extern const unsigned int ff_cuh264_kernels_ptx_len;
++
++typedef struct CUH264Context {
++    const AVClass *class;
++    CUH264Enc *enc;
++    AVBufferRef *device_ref;
++    AVCUDADeviceContext *hwctx;
++    enum AVPixelFormat sw_format;
++
++    int qp;
++    int gpu;
++    int deblock;
++    int skip_bias;
++    int repeat_headers;
++    int ip_offset;
++    int scenecut;
++    int profile;
++} CUH264Context;
++
++#define CHECK_CU(x) FF_CUDA_CHECK_DL(avctx, s->hwctx->internal->cuda_dl, x)
++
++static void cuh264_log(void *opaque, int level, const char *fmt, va_list vl)
++{
++    av_vlog(opaque, level, fmt, vl);
++}
++
++static int map_color(int v, int unspecified)
++{
++    return v == unspecified ? -1 : v;
++}
++
++static av_cold int cuh264_init(AVCodecContext *avctx)
++{
++    CUH264Context *s = avctx->priv_data;
++    AVHWDeviceContext *device;
++    CudaFunctions *cu;
++    CUH264EncConfig cfg;
++    CUcontext dummy;
++    char *ptx = NULL;
++    int ret;
++
++    if (avctx->pix_fmt == AV_PIX_FMT_CUDA) {
++        AVHWFramesContext *frames;
++        if (!avctx->hw_frames_ctx) {
++            av_log(avctx, AV_LOG_ERROR, "CUDA input requires hw_frames_ctx\n");
++            return AVERROR(EINVAL);
++        }
++        frames = (AVHWFramesContext *)avctx->hw_frames_ctx->data;
++        s->sw_format = frames->sw_format;
++        s->device_ref = av_buffer_ref(frames->device_ref);
++        if (!s->device_ref)
++            return AVERROR(ENOMEM);
++    } else {
++        s->sw_format = avctx->pix_fmt;
++        if (avctx->hw_device_ctx) {
++            s->device_ref = av_buffer_ref(avctx->hw_device_ctx);
++            if (!s->device_ref)
++                return AVERROR(ENOMEM);
++        } else {
++            char dev[16];
++            snprintf(dev, sizeof(dev), "%d", s->gpu);
++            ret = av_hwdevice_ctx_create(&s->device_ref, AV_HWDEVICE_TYPE_CUDA,
++                                         s->gpu >= 0 ? dev : NULL, NULL, 0);
++            if (ret < 0) {
++                av_log(avctx, AV_LOG_ERROR, "Failed to create a CUDA device\n");
++                return ret;
++            }
++        }
++    }
++    if (s->sw_format != AV_PIX_FMT_NV12 && s->sw_format != AV_PIX_FMT_YUV420P) {
++        av_log(avctx, AV_LOG_ERROR, "Unsupported input format %s, use nv12 or yuv420p\n",
++               av_get_pix_fmt_name(s->sw_format));
++        return AVERROR(ENOSYS);
++    }
++    device = (AVHWDeviceContext *)s->device_ref->data;
++    if (device->type != AV_HWDEVICE_TYPE_CUDA) {
++        av_log(avctx, AV_LOG_ERROR, "Hardware device is not a CUDA device\n");
++        return AVERROR(EINVAL);
++    }
++    s->hwctx = device->hwctx;
++    cu = s->hwctx->internal->cuda_dl;
++
++    cuh264enc_default_config(&cfg);
++    cfg.width  = avctx->width;
++    cfg.height = avctx->height;
++    if (avctx->framerate.num > 0 && avctx->framerate.den > 0) {
++        cfg.fps_num = avctx->framerate.num;
++        cfg.fps_den = avctx->framerate.den;
++    } else if (avctx->time_base.num > 0 && avctx->time_base.den > 0 &&
++               avctx->time_base.den <= 240 * avctx->time_base.num) {
++        cfg.fps_num = avctx->time_base.den;
++        cfg.fps_den = avctx->time_base.num;
++    }
++    cfg.sar_num = avctx->sample_aspect_ratio.num;
++    cfg.sar_den = avctx->sample_aspect_ratio.den;
++    cfg.gop_size = avctx->gop_size > 0 ? avctx->gop_size : 0;
++    if (avctx->bit_rate > 0 && s->qp < 0) {
++        cfg.rc_mode = CUH264_RC_ABR;
++        cfg.bitrate = avctx->bit_rate;
++        cfg.maxrate = avctx->rc_max_rate;
++        cfg.bufsize = avctx->rc_buffer_size;
++    } else {
++        cfg.rc_mode = CUH264_RC_CQP;
++        cfg.qp = s->qp >= 0 ? s->qp : 23;
++    }
++    if (avctx->qmin >= 0)
++        cfg.qp_min = avctx->qmin;
++    if (avctx->qmax >= 0)
++        cfg.qp_max = avctx->qmax;
++    cfg.ip_offset = s->ip_offset;
++    cfg.level_idc = avctx->level > 0 ? avctx->level : 0;
++    /* The bitstream only uses Constrained Baseline tools and therefore also
++     * conforms to Main and High: signal what the caller asked for. */
++    cfg.profile_idc = s->profile == AV_PROFILE_H264_HIGH ? 100 :
++                      s->profile == AV_PROFILE_H264_MAIN ? 77 : 66;
++    cfg.deblock = s->deblock;
++    cfg.scenecut = s->scenecut;
++    cfg.skip_bias = s->skip_bias;
++    cfg.repeat_headers = s->repeat_headers >= 0 ? s->repeat_headers :
++                         !(avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER);
++    cfg.full_range = avctx->color_range == AVCOL_RANGE_JPEG ? 1 :
++                     avctx->color_range == AVCOL_RANGE_MPEG ? 0 : -1;
++    cfg.colour_primaries = map_color(avctx->color_primaries, AVCOL_PRI_UNSPECIFIED);
++    cfg.transfer         = map_color(avctx->color_trc, AVCOL_TRC_UNSPECIFIED);
++    cfg.matrix           = map_color(avctx->colorspace, AVCOL_SPC_UNSPECIFIED);
++    cfg.log        = cuh264_log;
++    cfg.log_opaque = avctx;
++
++#if CONFIG_SHADER_COMPRESSION
++    {
++        uint8_t *out;
++        size_t out_len;
++        ret = ff_zlib_expand(avctx, &out, &out_len, ff_cuh264_kernels_ptx_data,
++                             ff_cuh264_kernels_ptx_len);
++        if (ret < 0)
++            return ret;
++        ptx = (char *)out; /* NUL terminated by ff_zlib_expand */
++    }
++#endif
++
++    ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
++    if (ret < 0) {
++        av_free(ptx);
++        return ret;
++    }
++    ret = cuh264enc_create(&s->enc, &cfg, cu, s->hwctx->cuda_ctx, s->hwctx->stream,
++                           ptx ? ptx : (const char *)ff_cuh264_kernels_ptx_data);
++    CHECK_CU(cu->cuCtxPopCurrent(&dummy));
++    av_free(ptx);
++    if (ret < 0)
++        return AVERROR_EXTERNAL;
++
++    if (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) {
++        const uint8_t *hdr;
++        size_t size;
++        cuh264enc_headers(s->enc, &hdr, &size);
++        avctx->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
++        if (!avctx->extradata)
++            return AVERROR(ENOMEM);
++        memcpy(avctx->extradata, hdr, size);
++        avctx->extradata_size = size;
++    }
++
++    avctx->profile      = cuh264enc_profile(s->enc) == 100 ? AV_PROFILE_H264_HIGH :
++                          cuh264enc_profile(s->enc) == 77  ? AV_PROFILE_H264_MAIN :
++                                                             AV_PROFILE_H264_CONSTRAINED_BASELINE;
++    avctx->level        = cuh264enc_level(s->enc);
++    avctx->has_b_frames = 0;
++
++    if (cfg.rc_mode == CUH264_RC_ABR) {
++        AVCPBProperties *cpb = ff_encode_add_cpb_side_data(avctx);
++        if (!cpb)
++            return AVERROR(ENOMEM);
++        cpb->avg_bitrate = avctx->bit_rate;
++        cpb->max_bitrate = avctx->rc_max_rate;
++        cpb->buffer_size = avctx->rc_buffer_size;
++    }
++
++    av_log(avctx, AV_LOG_VERBOSE, "h264_cuda: %dx%d %s, level %d\n", avctx->width,
++           avctx->height, av_get_pix_fmt_name(s->sw_format), avctx->level);
++    return 0;
++}
++
++static int cuh264_encode(AVCodecContext *avctx, AVPacket *pkt,
++                         const AVFrame *frame, int *got_packet)
++{
++    CUH264Context *s = avctx->priv_data;
++    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
++    CUH264EncFrame in = { 0 };
++    CUH264EncPacket out;
++    CUcontext dummy;
++    int ret;
++
++    in.on_device = frame->format == AV_PIX_FMT_CUDA;
++    in.format    = s->sw_format == AV_PIX_FMT_NV12 ? CUH264_FMT_NV12 : CUH264_FMT_YUV420P;
++    for (int i = 0; i < 3; i++) {
++        in.data[i]     = frame->data[i];
++        in.linesize[i] = frame->linesize[i];
++    }
++    in.force_idr = frame->pict_type == AV_PICTURE_TYPE_I;
++
++    ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
++    if (ret < 0)
++        return ret;
++    ret = cuh264enc_encode(s->enc, &in, &out);
++    CHECK_CU(cu->cuCtxPopCurrent(&dummy));
++    if (ret < 0)
++        return AVERROR_EXTERNAL;
++
++    ret = ff_get_encode_buffer(avctx, pkt, out.size, 0);
++    if (ret < 0)
++        return ret;
++    memcpy(pkt->data, out.data, out.size);
++    pkt->pts = pkt->dts = frame->pts;
++    if (out.keyframe)
++        pkt->flags |= AV_PKT_FLAG_KEY;
++    ff_encode_add_stats_side_data(pkt, out.qp * FF_QP2LAMBDA, NULL, 0,
++                                  out.pict_type == 'I' ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_P);
++    *got_packet = 1;
++    return 0;
++}
++
++static av_cold int cuh264_close(AVCodecContext *avctx)
++{
++    CUH264Context *s = avctx->priv_data;
++    if (s->enc) {
++        CudaFunctions *cu = s->hwctx->internal->cuda_dl;
++        CUcontext dummy;
++        if (CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx)) >= 0) {
++            cuh264enc_destroy(&s->enc);
++            CHECK_CU(cu->cuCtxPopCurrent(&dummy));
++        }
++    }
++    av_buffer_unref(&s->device_ref);
++    return 0;
++}
++
++#define OFFSET(x) offsetof(CUH264Context, x)
++#define VE AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
++static const AVOption options[] = {
++    { "qp",             "Constant QP (disables bitrate control)", OFFSET(qp),             AV_OPT_TYPE_INT,  { .i64 = -1 }, -1, 51, VE },
++    { "gpu",            "CUDA device index if no device/frames are given", OFFSET(gpu),   AV_OPT_TYPE_INT,  { .i64 = -1 }, -1, INT_MAX, VE },
++    { "deblock",        "In-loop deblocking filter",              OFFSET(deblock),        AV_OPT_TYPE_BOOL, { .i64 = 1 },  0, 1, VE },
++    { "skip_bias",      "Iterations biasing the motion field towards P_Skip", OFFSET(skip_bias), AV_OPT_TYPE_INT, { .i64 = 2 }, 0, 4, VE },
++    { "repeat_headers", "Write SPS/PPS in front of every IDR (-1 = auto)", OFFSET(repeat_headers), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, VE },
++    { "ip_offset",      "QP offset of I pictures",                OFFSET(ip_offset),      AV_OPT_TYPE_INT,  { .i64 = 3 },  0, 12, VE },
++    { "profile",        "Signalled profile (coding tools are always Constrained Baseline)", OFFSET(profile), AV_OPT_TYPE_INT, { .i64 = AV_PROFILE_H264_CONSTRAINED_BASELINE }, 0, INT_MAX, VE, .unit = "profile" },
++    { "constrained_baseline", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = AV_PROFILE_H264_CONSTRAINED_BASELINE }, 0, 0, VE, .unit = "profile" },
++    { "baseline",             NULL, 0, AV_OPT_TYPE_CONST, { .i64 = AV_PROFILE_H264_CONSTRAINED_BASELINE }, 0, 0, VE, .unit = "profile" },
++    { "main",                 NULL, 0, AV_OPT_TYPE_CONST, { .i64 = AV_PROFILE_H264_MAIN },                 0, 0, VE, .unit = "profile" },
++    { "high",                 NULL, 0, AV_OPT_TYPE_CONST, { .i64 = AV_PROFILE_H264_HIGH },                 0, 0, VE, .unit = "profile" },
++    { "scenecut",       "Code scene cuts as (non-IDR) I pictures, threshold in percent, 0 = off", OFFSET(scenecut), AV_OPT_TYPE_INT, { .i64 = 40 }, 0, 100, VE },
++    { NULL },
++};
++
++static const AVClass h264_cuda_class = {
++    .class_name = "h264_cuda",
++    .item_name  = av_default_item_name,
++    .option     = options,
++    .version    = LIBAVUTIL_VERSION_INT,
++};
++
++static const FFCodecDefault defaults[] = {
++    { "b",            "0"   },
++    { "g",            "250" },
++    { "qmin",         "-1"  },
++    { "qmax",         "-1"  },
++    { NULL },
++};
++
++static const AVCodecHWConfigInternal *const h264_cuda_hw_configs[] = {
++    HW_CONFIG_ENCODER_FRAMES(CUDA, CUDA),
++    HW_CONFIG_ENCODER_DEVICE(NONE, CUDA),
++    NULL,
++};
++
++const FFCodec ff_h264_cuda_encoder = {
++    .p.name         = "h264_cuda",
++    CODEC_LONG_NAME("H.264 encoder on CUDA cores (no NVENC required)"),
++    .p.type         = AVMEDIA_TYPE_VIDEO,
++    .p.id           = AV_CODEC_ID_H264,
++    .init           = cuh264_init,
++    FF_CODEC_ENCODE_CB(cuh264_encode),
++    .close          = cuh264_close,
++    .priv_data_size = sizeof(CUH264Context),
++    .p.priv_class   = &h264_cuda_class,
++    .defaults       = defaults,
++    .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DR1,
++    .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | FF_CODEC_CAP_INIT_CLEANUP,
++    CODEC_PIXFMTS(AV_PIX_FMT_CUDA, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P),
++    .color_ranges   = AVCOL_RANGE_MPEG | AVCOL_RANGE_JPEG,
++    .hw_configs     = h264_cuda_hw_configs,
++};
